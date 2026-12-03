@@ -1,34 +1,64 @@
 import json
 import os
+import tempfile
 
 import keras
 import numpy as np
 import pandas as pd
-import xarray as xr
+from scipy.special import erf, expit
 
-from src.utils.metrics import compute_metrics, evaluate_grid
-from src.nn.nn_preprocessing import NnPreprocessing  # noqa: F401  registers the layer, needed by load_model
-from src.utils.plotting import plot_cartesian, plot_heatmaps, plot_parity
+from src.model.muscle_map import MuscleMap
+from src.nn.nn_preprocessing import NnPreprocessing
+from src.utils.metrics import compute_metrics, evaluate_samples, torque_errors
+from src.utils.plotting import plot_cartesian, plot_parity
 
-INPUT_NAMES = ("W", "angle", "velocity", "torque")
-PREDICT_BATCH = 65536   # rows per call of predict: same result, bounded memory
-DIRECT_CALL_MAX = 1024  # up to this many rows the model is called directly, without predict
+PREDICT_BATCH = 65536   # rows per step of the forward pass: bounded memory
 
-def grid_inputs(lut) -> dict:
-    """Inputs of the network (physical units) at every grid point (W, angle, velocity, torque_norm) of a LUT.
-    Rows follow the order of the LUT arrays: an output reshaped to lut.activations.shape is back on the grid."""
-    grid_shape = lut.activations.shape[:-1]                       # (n_W, A, V, T)
+# hidden functions in numpy, same as keras.activations (gelu: exact, with erf)
+NUMPY_FUNCTION = {
+    "relu": lambda x: np.maximum(x, 0.0),
+    "gelu": lambda x: 0.5 * x * (1.0 + erf(x / np.sqrt(2.0))),
+    "tanh": np.tanh,
+    "silu": lambda x: x * expit(x),
+    "sigmoid": expit,
+}
 
-    def column(values):
-        # one axis (or table) of the LUT -> value at every grid point -> column (N, 1)
-        return np.broadcast_to(values, grid_shape).reshape(-1, 1).astype("float32")
 
-    return {
-        "W": column(lut.w[:, None, None, None]),
-        "angle": column(lut.theta[None, :, None, None]),
-        "velocity": column(lut.theta_dot[None, None, :, None]),
-        "torque": column(lut.tau[None, :, :, :]),
-    }
+HISTORY_CURVES = {"loss": "loss", "u_mse": "MSE u", "torque_mse": r"MSE torque [Nm$^2$]"}
+
+
+def plot_histories(nets: dict, save_dir: str = None, show: bool = True) -> None:
+    """Training of several networks {name: NeuralNetwork}, one plot per curve of HISTORY_CURVES (loss, MSE u,
+    MSE torque) with one line per network; shorter trainings end earlier."""
+    n = max(len(nn.history["epoch"]) for nn in nets.values())
+    for key, label in HISTORY_CURVES.items():
+        y = [np.pad(np.asarray(nn.history[key], float), (0, n - len(nn.history[key])), constant_values=np.nan)
+             for nn in nets.values()]
+        plot_cartesian(title=f"Training: {label}", x=np.arange(1, n + 1), y=y, labels=list(nets),
+                       x_label="epoch", y_label=label, log_y=True, show=show,
+                       save_path=None if save_dir is None else os.path.join(save_dir, f"training_{key}.png"))
+
+
+def plot_torque_error_by(nets: dict, dataset, quantity: str = "rho", stat: str = "p95", bins: int = 20,
+                         save_path: str = None, show: bool = True) -> None:
+    """stat ("p95" or "mean") of the torque error in bins of quantity, one line per network {name: NeuralNetwork}.
+    quantity: "rho", "W", a DoF name (angle) or "<dof>_dot" (velocity)."""
+    first = next(iter(nets.values()))
+    X, _ = first.predict_dataset(dataset)
+    values, label = first._quantity(dataset, X, quantity)
+    edges = np.linspace(values.min(), values.max(), bins + 1)
+    plot_cartesian(title=f"Torque error ({stat}) against {label}", x=0.5 * (edges[1:] + edges[:-1]),
+                   y=[_binned(nn.torque_errors(dataset)[1], values, edges)[stat] for nn in nets.values()],
+                   labels=list(nets), x_label=label, y_label="torque error [Nm]", save_path=save_path, show=show)
+
+
+def _binned(error, values, edges) -> dict:
+    """Mean and p95 of error in the bins of values (NaN for an empty bin)."""
+    which = np.clip(np.digitize(values, edges) - 1, 0, len(edges) - 2)
+    groups = [error[which == b] for b in range(len(edges) - 1)]
+    return {"mean": np.array([g.mean() if len(g) else np.nan for g in groups]),
+            "p95": np.array([np.percentile(g, 95) if len(g) else np.nan for g in groups])}
+
 
 def _to_builtin(value):
     """json.dump cannot write numpy types: numpy scalar -> Python number, array -> list."""
@@ -38,217 +68,137 @@ def _to_builtin(value):
         return value.tolist()
     raise TypeError(f"{type(value).__name__} is not JSON serializable")
 
+
 class NeuralNetwork:
-    def __init__(self, nn_name: str, model: keras.Model,
-                 lut_name: str, p: float, muscles_names: list,
-                 num_hidden_layers: int, hidden_units: int, hidden_function: str,
-                 output_function: str, seed: int,
-                 epochs: int, batch_size: int, learning_rate: float, lr_final_factor: float,
-                 history: dict, train_metrics: dict = None, validation_metrics: dict = None,
-                 validation_lut_name: str = None):
+    """Allocator (W, angle, velocity, torque) -> features (NnPreprocessing) -> MLP -> clip -> u.
+    Same interface as OnlineSolver: get_activations and last (rho, saturated) for the logs of Simulation."""
 
-        # metadata
+    def __init__(self, nn_name: str, model: keras.Model, preprocessing: NnPreprocessing, muscle_names: list,
+                 structure: dict, training: list = None, history: dict = None, metrics: dict = None):
         self.nn_name = nn_name
-        self.model = model # Keras model with the clip: (W, angle, velocity, torque) -> u
+        self.model = model                      # Keras: features -> u_raw (no clip)
+        self.pre = preprocessing
+        self.muscle_names = list(muscle_names)
+        self.structure = structure              # num_hidden_layers, hidden_units, hidden_function, seed
+        self.training = training or []          # one dict per training call (one per round)
+        self.history = history or {}            # one value per epoch: epoch, round, loss, ..., learning_rate
+        self.metrics = metrics or {}            # e.g. {"test": {...}}
+        self.last = {}
+        self._layers = None                     # (kernel, bias) of the Dense layers, for the numpy forward pass
 
-        # origin: the LUT used for training
-        self.lut_name = lut_name
-        self.validation_lut_name = validation_lut_name
-        self.p = p
-        self.muscles_names = muscles_names # titles of the plots
+    @property
+    def num_parameters(self) -> int:
+        return self.model.count_params()
 
-        # structure
-        self.num_hidden_layers = num_hidden_layers
-        self.hidden_units = hidden_units
-        self.hidden_function = hidden_function
-        self.output_function = output_function
-        self.seed = seed
-        self.num_parameters = self.model.count_params()
+    @property
+    def p_value(self) -> float:
+        """p of the cost the network learnt: same name as OnlineSolver, read by Simulation."""
+        return self.pre.p
 
-        # training
-        self.epochs = epochs
-        self.batch_size = batch_size
-        self.learning_rate = learning_rate # initial lr of the cosine decay
-        self.lr_final_factor = lr_final_factor
-        self.history = history # {"loss": [...], "mae": [...], "learning_rate": [...]}, one value per epoch
+    @property
+    def rho_max(self) -> float:
+        return self.pre.rho_max
 
-        # metrics
-        self.train_metrics = train_metrics if train_metrics is not None else {}
-        self.validation_metrics = validation_metrics if validation_metrics is not None else {}
-    
-    # ----- load -----
+    # ----- allocator -----
+    def get_activations(self, W, theta, theta_dot, tau) -> np.ndarray:
+        """u in [0, 1]: (M,) for one state (theta (n,)), (N, M) for theta (N, n)."""
+        single = np.ndim(theta) == 1
+        X, rho = self.pre.features(W, theta, theta_dot, tau)
+        u = np.clip(self.predict_raw(X), 0.0, 1.0)
+        self.last = dict(rho=float(rho[0]), saturated=bool(rho[0] >= self.pre.rho_max), iterations=np.nan)
+        return u[0] if single else u
+
+    def predict_raw(self, X) -> np.ndarray:
+        """u_raw (before the clip) from the features X (N, F): forward pass in numpy, same result as the Keras
+        model without its overhead per call (one controller step: tens of us instead of ms)."""
+        if self._layers is None:
+            self.sync_weights()
+        hidden = NUMPY_FUNCTION[self.structure["hidden_function"]]
+        X = np.asarray(X, dtype="float32")
+        out = np.empty((len(X), self._layers[-1][1].shape[0]))
+        for start in range(0, len(X), PREDICT_BATCH):
+            h = X[start:start + PREDICT_BATCH]
+            for kernel, bias in self._layers[:-1]:
+                h = hidden(h @ kernel + bias)
+            out[start:start + PREDICT_BATCH] = h @ self._layers[-1][0] + self._layers[-1][1]
+        return out
+
+    def sync_weights(self) -> None:
+        """Read the weights of the Keras model for the numpy forward pass: after every training."""
+        self._layers = [tuple(layer.get_weights()) for layer in self.model.layers
+                        if isinstance(layer, keras.layers.Dense)]
+
+    # ----- evaluation -----
+    def predict_dataset(self, dataset) -> tuple:
+        """Features X (N, F) and u = clip(u_raw) (N, M) at every sample of a dataset."""
+        theta, theta_dot, _, _ = dataset.sample_states()
+        X, _ = self.pre.features(dataset.W, theta, theta_dot, dataset.tau)
+        return X, np.clip(self.predict_raw(X), 0.0, 1.0)
+
+    def torque_errors(self, dataset) -> tuple:
+        """Features X and torque error |K·(u_NN - u_solver)| [Nm] of every sample."""
+        X, u = self.predict_dataset(dataset)
+        return X, torque_errors(dataset.K[dataset.state], u, dataset.u)
+
+    def evaluate(self, dataset) -> dict:
+        """Errors on u and torque error on every sample of a dataset (e.g. the fixed test set)."""
+        _, u = self.predict_dataset(dataset)
+        return evaluate_samples(u, dataset.u, dataset.K[dataset.state])
+
+    # ----- save / load -----
+    def save(self, dir_nn: str) -> None:
+        """{nn_name}.keras, _muscle_map.nc, _history.csv and _metadata.json (written last: a folder with
+        a metadata file always holds a complete network)."""
+        os.makedirs(dir_nn, exist_ok=True)
+        files = {"model": f"{self.nn_name}.keras", "muscle_map": f"{self.nn_name}_muscle_map.nc",
+                 "history": f"{self.nn_name}_history.csv"}
+        self.model.save(os.path.join(dir_nn, files["model"]))
+        self.pre.muscle_map.save_nc(os.path.join(dir_nn, files["muscle_map"]))
+        pd.DataFrame(self.history).to_csv(os.path.join(dir_nn, files["history"]), index=False)
+
+        metadata = {"nn_name": self.nn_name, "muscle_names": self.muscle_names,
+                    "preprocessing": self.pre.to_dict(), "structure": self.structure,
+                    "num_parameters": self.num_parameters, "training": self.training, "metrics": self.metrics,
+                    "keras_version": keras.__version__, "keras_backend": keras.backend.backend(), "files": files}
+        path_json = os.path.join(dir_nn, f"{self.nn_name}_metadata.json")
+        with open(path_json + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(metadata, f, indent=4, default=_to_builtin)
+        os.replace(path_json + ".tmp", path_json)
+        print(f"Neural network saved in: {dir_nn}")
+
     @classmethod
     def load(cls, dir_nn: str) -> "NeuralNetwork":
         json_files = [f for f in os.listdir(dir_nn) if f.endswith("_metadata.json")]
         if len(json_files) != 1:
-            raise FileNotFoundError(f"Expected 1 '*_metadata.json' in {dir_nn}, found {len(json_files)}: {json_files}")
+            raise FileNotFoundError(f"Expected 1 '*_metadata.json' in {dir_nn}, found {json_files}")
         with open(os.path.join(dir_nn, json_files[0]), encoding="utf-8") as f:
-            metadata = json.load(f)
-        files = metadata["files"]
-        structure = metadata["structure"]
-        training = metadata["training"]
-
-        # model only for prediction: training is done by NnGenerator, so no compile
+            meta = json.load(f)
+        files = meta["files"]
         model = keras.models.load_model(os.path.join(dir_nn, files["model"]), compile=False)
-
-        # history: CSV (one row per epoch) -> {"loss": [...], "mae": [...], "learning_rate": [...]}
-        history_df = pd.read_csv(os.path.join(dir_nn, files["history"]))
-        history = {column: history_df[column].tolist() for column in history_df.columns if column != "epoch"}
-
-        nn = cls(nn_name=metadata["nn_name"],
-                 model=model,
-                 lut_name=metadata["lut_name"],
-                 p=metadata["p"],
-                 muscles_names=metadata["muscles_names"],
-                 num_hidden_layers=structure["num_hidden_layers"],
-                 hidden_units=structure["hidden_units"],
-                 hidden_function=structure["hidden_function"],
-                 output_function=structure["output_function"],
-                 seed=structure["seed"],
-                 epochs=training["epochs"],
-                 batch_size=training["batch_size"],
-                 learning_rate=training["learning_rate"],
-                 lr_final_factor=training["lr_final_factor"],
-                 history=history,
-                 train_metrics=metadata["train_metrics"],
-                 validation_metrics=metadata.get("validation_metrics", {}),
-                 validation_lut_name=metadata.get("validation_lut_name"))
-
-        # the files must describe the same network
-        if nn.num_parameters != structure["num_parameters"]:
-            raise ValueError(f"{files['model']} has {nn.num_parameters} parameters, "
-                             f"the metadata say {structure['num_parameters']}")
-        return nn
-
-    # ----- save -----
-    def save(self, dir_nn: str, lut=None) -> None:
-        """Save the network in dir_nn: {nn_name}.keras, {nn_name}_history.csv, {nn_name}_metadata.json.
-        With lut (the training LUT) also {nn_name}_predictions.nc.
-        The metadata are written last: a folder with a metadata file always contains a complete network."""
-        os.makedirs(dir_nn, exist_ok=True)
-        files = {"model": f"{self.nn_name}.keras",
-                 "history": f"{self.nn_name}_history.csv"}
-        if lut is not None:
-            files["predictions"] = f"{self.nn_name}_predictions.nc"
-            self._save_predictions_nc(lut, os.path.join(dir_nn, files["predictions"]))
-
-        # Keras model: pre-processing + network + clip
-        self.model.save(os.path.join(dir_nn, files["model"]))
-
-        # history: one row per epoch
-        history_df = pd.DataFrame(self.history)
-        history_df.insert(0, "epoch", np.arange(1, len(history_df) + 1))
-        history_df.to_csv(os.path.join(dir_nn, files["history"]), index=False)
-
-        # metadata: everything that is not in the model
-        metadata = {
-            "nn_name": self.nn_name,
-            "lut_name": self.lut_name,
-            "p": self.p,
-            "muscles_names": self.muscles_names,
-            "structure": {
-                "num_hidden_layers": self.num_hidden_layers,
-                "hidden_units": self.hidden_units,
-                "hidden_function": self.hidden_function,
-                "output_function": self.output_function,
-                "seed": self.seed,
-                "num_parameters": self.num_parameters,
-            },
-            "training": {
-                "epochs": self.epochs,
-                "batch_size": self.batch_size,
-                "learning_rate": self.learning_rate,
-                "lr_final_factor": self.lr_final_factor,
-            },
-            "train_metrics": self.train_metrics,
-            "validation_metrics": self.validation_metrics,
-            "validation_lut_name": self.validation_lut_name,
-            "keras_version": keras.__version__,
-            "keras_backend": keras.backend.backend(),
-            "files": files,
-        }
-        path_json = os.path.join(dir_nn, f"{self.nn_name}_metadata.json")
-        temp_file = path_json + ".tmp"
-        with open(temp_file, "w", encoding="utf-8") as f:
-            json.dump(metadata, f, indent=4, default=_to_builtin)
-        os.replace(temp_file, path_json)
-        print(f"Neural network saved in: {dir_nn}")
-
-    # ----- evaluation -----
-    def evaluate(self, lut) -> dict:
-        """Metrics of the network on every grid point of a LUT (the training LUT or another one):
-        errors on u (global and per muscle) and torque error |tau_0 + K·u - tau_ref| [Nm]."""
-        return evaluate_grid(np.clip(self._predict_grid(lut), 0.0, 1.0), lut)
-
-    # ----- validation -----
-    def validate(self, lut) -> dict:
-        """Metrics on a validation LUT (points not in the training grid, exact targets): saved in
-        self.validation_metrics, together with the name of the LUT they refer to."""
-        if lut.lut_name == self.lut_name:
-            raise ValueError(f"'{lut.lut_name}' is the training LUT: it cannot be used for validation")
-        if lut.p != self.p or list(lut.muscles_names) != list(self.muscles_names):
-            raise ValueError(f"'{lut.lut_name}' has a different p or different muscles from the training LUT")
-
-        metrics = self.evaluate(lut)
-        self.validation_metrics = metrics
-        self.validation_lut_name = lut.lut_name
-        return metrics
-
-    # ----- get values -----
-    def get_activations(self, w, theta, theta_dot, tau) -> np.ndarray:
-        """Activations u (N, M) in [0, 1]: same interface as Lut.get_activations (W, angle [deg],
-        velocity [deg/s], torque [Nm]; scalars or arrays, broadcast together). Unlike the LUT: any W in [0, 1],
-        and no NaN outside the grid (angle and velocity are saturated by the pre-processing)."""
-        w, theta, theta_dot, tau = np.broadcast_arrays(*(np.atleast_1d(np.asarray(v, dtype="float32"))
-                                                         for v in (w, theta, theta_dot, tau)))
-        x = {name: values.reshape(-1, 1) for name, values in zip(INPUT_NAMES, (w, theta, theta_dot, tau))}
-
-        if len(w) <= DIRECT_CALL_MAX:
-            # few rows (e.g. one step of the controller): direct call, no overhead of predict
-            u = keras.ops.convert_to_numpy(self.model(x, training=False))
-        else:
-            u = self.model.predict(x, batch_size=PREDICT_BATCH, verbose=0)
-        return u.astype(float)
+        muscle_map = MuscleMap.load(os.path.join(dir_nn, files["muscle_map"]))
+        history = pd.read_csv(os.path.join(dir_nn, files["history"])).to_dict(orient="list")
+        return cls(meta["nn_name"], model, NnPreprocessing(muscle_map, **meta["preprocessing"]),
+                   meta["muscle_names"], meta["structure"], meta["training"], history, meta["metrics"])
 
     # ----- print -----
     def print_info(self) -> None:
-        print(f"Neural network: {self.nn_name}")
-        print(f"Trained on LUT: {self.lut_name} (p = {self.p:g})")
-        print(f"Structure: {self.num_hidden_layers} hidden layers of {self.hidden_units} neurons, "
-              f"hidden function '{self.hidden_function}', output function '{self.output_function}', "
-              f"seed {self.seed}")
-        print(f"Parameters: {self.num_parameters}")
-        print(f"Training: {self.epochs} epochs, batch size {self.batch_size}, "
-              f"lr {self.learning_rate:g} -> {self.learning_rate * self.lr_final_factor:g} (cosine decay)")
-        print(f"Final loss: {self.history['loss'][-1]:.3e}")
-        self._print_metrics("Train metrics", self.train_metrics)
-        if self.validation_metrics:
-            self._print_metrics(f"Validation metrics ({self.validation_lut_name})", self.validation_metrics)
-    
-    @staticmethod
-    def _print_metrics(title: str, metrics: dict) -> None:
-        # only the scalar metrics: the per-muscle vectors are in the metadata file
-        print(f"{title}:")
-        for name, value in metrics.items():
-            if isinstance(value, (int, float)):
-                print(f"  {name:<20}: {value:.4g}")
-
-    def print_validation_metrics(self):
-        if self.validation_metrics:
-            self._print_metrics(f"Validation metrics ({self.validation_lut_name})", self.validation_metrics)
+        s = self.structure
+        print(f"Neural network: {self.nn_name} ({self.num_parameters} param)")
+        print(f"Structure: {s['num_hidden_layers']} x {s['hidden_units']} '{s['hidden_function']}', "
+              f"seed {s['seed']}; {self.pre.n_features} features, {len(self.muscle_names)} outputs")
+        print(f"Training: {len(self.training)} calls, {len(self.history.get('epoch', []))} epochs")
+        for name, metrics in self.metrics.items():
+            values = ", ".join(f"{k} {v:.4g}" for k, v in metrics.items() if isinstance(v, (int, float)))
+            print(f"{name}: {values}")
 
     # ----- plots -----
     def plot_structure(self, save_path: str = None, show: bool = True) -> None:
-        """Graph of the layers (inputs, pre-processing, hidden layers, u_raw, clip).
-        Keras always writes a file: without save_path it goes in a temporary folder.
-        Needs pydot and Graphviz installed."""
-        if save_path is not None:
-            os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
-            to_file = save_path
-        else:
-            to_file = os.path.join(tempfile.gettempdir(), f"{self.nn_name}_graph.png")
-        image = keras.utils.plot_model(self.model, to_file=to_file, show_shapes=True,
-                                       show_layer_names=True, rankdir="LR", dpi=150)
+        """Graph of the layers of the Keras model (features -> hidden layers -> u_raw; pre-processing and clip
+        are outside the model). Needs pydot and Graphviz; without them use self.model.summary()."""
+        to_file = save_path or os.path.join(tempfile.gettempdir(), f"{self.nn_name}_structure.png")
+        os.makedirs(os.path.dirname(os.path.abspath(to_file)), exist_ok=True)
+        image = keras.utils.plot_model(self.model, to_file=to_file, show_shapes=True, show_layer_names=True,
+                                       show_layer_activations=True, rankdir="LR", dpi=150)
         if save_path is not None:
             print(f"Plot saved in: {save_path}")
         if show and image is not None:
@@ -256,185 +206,59 @@ class NeuralNetwork:
             display(image)
 
     def plot_loss(self, save_path: str = None, show: bool = True) -> None:
-        epochs = np.arange(1, len(self.history["loss"]) + 1)
+        h = self.history
         plot_cartesian(title=f"{self.nn_name} ({self.num_parameters} param): training loss",
-                       x=epochs,
-                       y=np.asarray(self.history["loss"]),       # array: a list would be read as many curves
-                       x_label="epoch",
-                       y_label="loss (MSE)",
-                       log_y=True,
-                       save_path=save_path,
-                       show=show)
+                       x=np.asarray(h["epoch"]), y=[np.asarray(h[k]) for k in ("loss", "u_mse", "torque_mse")],
+                       labels=["loss", "MSE u", r"MSE torque [Nm$^2$]"], x_label="epoch", log_y=True,
+                       spans=self._round_spans(), save_path=save_path, show=show)
 
     def plot_learning_rate(self, save_path: str = None, show: bool = True) -> None:
-        epochs = np.arange(1, len(self.history["learning_rate"]) + 1)
-        plot_cartesian(title=f"{self.nn_name}: learning rate",
-                       x=epochs,
-                       y=np.asarray(self.history["learning_rate"]),
-                       x_label="epoch",
-                       y_label="learning rate",
-                       log_y=True,
-                       save_path=save_path,
-                       show=show)
+        plot_cartesian(title=f"{self.nn_name}: learning rate", x=np.asarray(self.history["epoch"]),
+                       y=np.asarray(self.history["learning_rate"]), x_label="epoch", y_label="learning rate",
+                       log_y=True, spans=self._round_spans(), save_path=save_path, show=show)
 
-    def plot_heatmaps_activations(self, lut, w: float, velocity: float = 0.0,
-                                  theta_req: float = None, tau_norm_req: float = None,
-                                  save_path: str = None, show: bool = True) -> None:
-        """u of the network over (angle, torque_norm), at the grid W and velocity of the LUT nearest to w, velocity."""
-        iw, iv, u = self._predict_slice(lut, w, velocity)
-        plot_heatmaps(title=rf"{self.nn_name}: u at W = {lut.w[iw]:g}, "
-                            rf"$\dot{{\theta}}$ = {lut.theta_dot[iv]:g} deg/s",
-                      x=lut.theta,
-                      y=lut.tau_norm,
-                      z=[u[:, :, i] for i in range(u.shape[-1])],
-                      subplot_titles=self._subplot_titles(),
-                      x_label=r"$\theta$ [deg]",
-                      y_label=r"$\tau_{norm}$",
-                      colorbar_label="u",
-                      vmin=0.0,
-                      vmax=1.0,
-                      x_req=theta_req,
-                      y_req=tau_norm_req,
-                      marker_color="red",
-                      save_path=save_path,
-                      show=show)
+    def plot_parity(self, dataset, max_points: int = 20000, seed: int = 0,
+                    save_path: str = None, show: bool = True) -> None:
+        """u_NN against u of the solver, one panel per muscle; at most max_points random points drawn."""
+        _, u = self.predict_dataset(dataset)
+        metrics = compute_metrics(dataset.u, u)
+        texts = [f"RMSE {a:.3f}   R² {b:.4f}" for a, b in zip(metrics["rmse_per_muscle"], metrics["r2_per_muscle"])]
+        drawn = np.random.default_rng(seed).choice(len(u), size=min(max_points, len(u)), replace=False)
+        M = u.shape[1]
+        plot_parity(title=f"{self.nn_name} ({self.num_parameters} param): parity",
+                    x=[[dataset.u[drawn, i] for i in range(M)]], y=[[u[drawn, i] for i in range(M)]],
+                    subplot_titles=[f"u({i + 1}): {m}" for i, m in enumerate(self.muscle_names)],
+                    texts=[texts], x_label="u solver", y_label="u NN", ncols=4, save_path=save_path, show=show)
 
-    def plot_heatmaps_error(self, lut, w: float, velocity: float = 0.0,
-                            theta_req: float = None, tau_norm_req: float = None,
-                            save_path: str = None, show: bool = True) -> None:
-        """u_NN - u_LUT over (angle, torque_norm): red = network too high, blue = too low."""
-        iw, iv, u = self._predict_slice(lut, w, velocity)
-        error = u - lut.activations[iw, :, iv, :, :]                     # (A, T, M)
-        plot_heatmaps(title=rf"{self.nn_name}: $u_{{NN}} - u_{{LUT}}$ at W = {lut.w[iw]:g}, "
-                            rf"$\dot{{\theta}}$ = {lut.theta_dot[iv]:g} deg/s",
-                      x=lut.theta,
-                      y=lut.tau_norm,
-                      z=[error[:, :, i] for i in range(error.shape[-1])],
-                      subplot_titles=self._subplot_titles(),
-                      x_label=r"$\theta$ [deg]",
-                      y_label=r"$\tau_{norm}$",
-                      colorbar_label="error",
-                      cmap="bwr",
-                      centered=True,
-                      x_req=theta_req,
-                      y_req=tau_norm_req,
-                      marker_color="black",
-                      save_path=save_path,
-                      show=show)
+    def plot_torque_error_by(self, dataset, quantity: str = "rho", bins: int = 20,
+                             save_path: str = None, show: bool = True) -> None:
+        """Mean and p95 of the torque error in bins of quantity: "rho" (requested torque), "W", or a DoF
+        name for its angle ("<dof>") or velocity ("<dof>_dot")."""
+        X, error = self.torque_errors(dataset)
+        values, label = self._quantity(dataset, X, quantity)
+        edges = np.linspace(values.min(), values.max(), bins + 1)
+        binned = _binned(error, values, edges)
+        plot_cartesian(title=f"{self.nn_name}: torque error against {label}", x=0.5 * (edges[1:] + edges[:-1]),
+                       y=[binned["mean"], binned["p95"]], labels=["mean", "p95"], x_label=label,
+                       y_label="torque error [Nm]", save_path=save_path, show=show)
 
-    def plot_heatmap_torque_error(self, lut, w: float, velocity: float = 0.0,
-                                  theta_req: float = None, tau_norm_req: float = None,
-                                  save_path: str = None, show: bool = True) -> None:
-        """tau_0 + K·u_NN - tau_ref [Nm] over (angle, torque_norm): red = torque too high, blue = too low."""
-        iw, iv, u = self._predict_slice(lut, w, velocity)
-        tau_nn = lut.tau_0[:, None] + np.einsum("am,atm->at", lut.k[:, iv, :], u)    # (A, T)
-        torque_error = tau_nn - lut.tau[:, iv, :]
-        plot_heatmaps(title=rf"{self.nn_name}: torque error at W = {lut.w[iw]:g}, "
-                            rf"$\dot{{\theta}}$ = {lut.theta_dot[iv]:g} deg/s",
-                      x=lut.theta,
-                      y=lut.tau_norm,
-                      z=[torque_error],
-                      subplot_titles=[r"$\tau_0 + K \cdot u_{NN} - \tau_{ref}$"],
-                      x_label=r"$\theta$ [deg]",
-                      y_label=r"$\tau_{norm}$",
-                      colorbar_label="torque error [Nm]",
-                      cmap="bwr",
-                      centered=True,
-                      x_req=theta_req,
-                      y_req=tau_norm_req,
-                      marker_color="black",
-                      ncols=1,
-                      save_path=save_path,
-                      show=show)
+    # ----- utils -----
+    def _round_spans(self) -> list:
+        """Grey band on the epochs of the odd rounds: where every round starts."""
+        epoch, rounds = np.asarray(self.history["epoch"]), np.asarray(self.history["round"])
+        return [(epoch[rounds == r].min() - 0.5, epoch[rounds == r].max() + 0.5, None, "tab:gray")
+                for r in np.unique(rounds) if r % 2 == 1]
 
-    def plot_parity(self, lut, w: float = None, velocity: float = None, max_points: int = 20000,
-                    seed: int = 0, save_path: str = None, show: bool = True) -> None:
-        """u_NN against u_LUT, one panel per muscle: on the whole grid, or only at one W and/or one velocity
-        (the grid values nearest to w, velocity). RMSE and R2 on all the selected points; at most max_points
-        random points are drawn (always the same ones for the same seed)."""
-        u_pred = np.clip(self._predict_grid(lut), 0.0, 1.0)            # (n_W, A, V, T, M)
-        u_target = lut.activations
-
-        # selection: one W and/or one velocity of the grid (None = all of them)
-        selection = []
-        iw, iv = slice(None), slice(None)
-        if w is not None:
-            iw = int(np.argmin(np.abs(lut.w - w)))
-            selection.append(f"W = {lut.w[iw]:g}")
-        if velocity is not None:
-            iv = int(np.argmin(np.abs(lut.theta_dot - velocity)))
-            selection.append(f"velocity = {lut.theta_dot[iv]:g} deg/s")
-        n_outputs = u_pred.shape[-1]
-        u_pred = u_pred[iw, :, iv].reshape(-1, n_outputs)             # (N, M)
-        u_target = u_target[iw, :, iv].reshape(-1, n_outputs)
-
-        # metrics on all the selected points
-        metrics = compute_metrics(u_target, u_pred)
-        texts = [f"RMSE {rmse:.3f}   R² {r2:.4f}"
-                 for rmse, r2 in zip(metrics["rmse_per_muscle"], metrics["r2_per_muscle"])]
-
-        # points drawn: a random subset, the same for the same seed
-        n_points = len(u_target)
-        rng = np.random.default_rng(seed)
-        drawn = rng.choice(n_points, size=min(max_points, n_points), replace=False)
-
-        plot_parity(title=f"{self.nn_name} ({self.num_parameters} param): parity, "
-                    f"{', '.join(selection) if selection else 'whole grid'}",
-            x=[[u_target[drawn, i] for i in range(n_outputs)]],      # one series: this network
-            y=[[u_pred[drawn, i] for i in range(n_outputs)]],
-            labels=[f"{self.nn_name} ({self.num_parameters} param)"],
-            subplot_titles=self._subplot_titles(),
-            texts=[texts],
-            x_label="u LUT",
-            y_label="u NN",
-            save_path=save_path,
-            show=show)
-        
-    # ----- utils for the plots -----
-    def _predict_slice(self, lut, w: float, velocity: float):
-        """u of the network on one slice of the LUT grid: all angles and torques, at the grid W and velocity
-        nearest to w, velocity. Returns iw, iv and u (A, T, M)."""
-        iw = int(np.argmin(np.abs(lut.w - w)))
-        iv = int(np.argmin(np.abs(lut.theta_dot - velocity)))
-        n_angles, n_torques = len(lut.theta), len(lut.tau_norm)
-
-        theta = np.repeat(lut.theta, n_torques)          # angle of every point of the slice, angle by angle
-        tau = lut.tau[:, iv, :].ravel()                  # torque [Nm] of the same points, same order
-        u = self.get_activations(lut.w[iw], theta, lut.theta_dot[iv], tau)
-        return iw, iv, u.reshape(n_angles, n_torques, -1)
-
-    def _subplot_titles(self) -> list:
-        return [f"u({i + 1}): {name}" for i, name in enumerate(self.muscles_names)]
-
-    # ----- Utils -----
-    def _save_predictions_nc(self, lut, path_nc: str) -> None:
-        """u_raw (network, before the clip) and u_target (LUT) on the grid of the training LUT, plus what is
-        needed to plot in Nm and to compute the torque error without the LUT. Same coordinates as the LUT file."""
-        if lut.lut_name != self.lut_name:
-            raise ValueError(f"The network was trained on '{self.lut_name}', not on '{lut.lut_name}'")
-
-        u_raw = self._predict_grid(lut)
-        grid_dims = ("W", "angle", "velocity", "torque_norm", "act")
-        coords = {"W": lut.w, "angle": lut.theta, "velocity": lut.theta_dot, "torque_norm": lut.tau_norm,
-                  "act": np.arange(1, u_raw.shape[-1] + 1)}
-        data_vars = {
-            "u_raw": (grid_dims, u_raw.astype("float32")),
-            "u_target": (grid_dims, lut.activations.astype("float32")),   # act of the LUT (act = u, static)
-            "torque": (("angle", "velocity", "torque_norm"), lut.tau),     # torque_ref [Nm] of every grid point
-            "tau_0": (("angle",), lut.tau_0),
-            "K": (("angle", "velocity", "act"), lut.k),
-        }
-        attrs = {"nn_name": self.nn_name, "lut_name": self.lut_name, "p": self.p,
-                 "muscles_names": ",".join(self.muscles_names)}
-        ds = xr.Dataset(data_vars=data_vars, coords=coords, attrs=attrs)
-
-        # temporary file + replace: a file on disk is always complete
-        temp_file = path_nc + ".tmp"
-        ds.to_netcdf(temp_file)
-        os.replace(temp_file, path_nc)
-
-    def _predict_grid(self, lut) -> np.ndarray:
-        """u_raw (before the clip) at every grid point of a LUT: (n_W, A, V, T, M)."""
-        raw_model = keras.Model(self.model.input, self.model.get_layer("u_raw").output)
-        u_raw = raw_model.predict(grid_inputs(lut), batch_size=PREDICT_BATCH, verbose=0)
-        return u_raw.reshape(lut.activations.shape)
+    def _quantity(self, dataset, X, quantity: str) -> tuple:
+        n = self.pre.n_dofs
+        if quantity == "rho":
+            return (X[:, -1] + 1.0) / 2.0 * self.pre.rho_max, r"$\rho$"
+        if quantity == "W":
+            return dataset.W, "W"
+        theta, theta_dot, _, _ = dataset.sample_states()
+        for k, dof in enumerate(dataset.dof_names[:n]):
+            if quantity == dof:
+                return theta[:, k], f"{dof} [deg]"
+            if quantity == f"{dof}_dot":
+                return theta_dot[:, k], f"{dof} velocity [deg/s]"
+        raise ValueError(f"quantity: 'rho', 'W', a DoF name or '<dof>_dot', got '{quantity}'")

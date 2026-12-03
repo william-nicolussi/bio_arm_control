@@ -95,6 +95,32 @@ def summary_table(sims) -> pd.DataFrame:
     return pd.DataFrame({label: sim.summary() for label, sim in _as_dict(sims).items()}).T
 
 
+def replay_table(replays: dict, reference: str = "solver") -> pd.DataFrame:
+    """One row per allocator from Simulation.replay (same inputs): torque error [Nm], difference of u from the
+    reference allocator and time per call [us]."""
+    u_ref = replays[reference].filter(regex="^u_").to_numpy()
+    rows = {}
+    for label, df in replays.items():
+        du = np.abs(df.filter(regex="^u_").to_numpy() - u_ref)
+        error = df["torque_err"].to_numpy()
+        rows[label] = {"torque err mean [Nm]": error.mean(), "torque err p95 [Nm]": np.percentile(error, 95),
+                       "torque err max [Nm]": error.max(), f"mean |u - u_{reference}|": du.mean(),
+                       f"max |u - u_{reference}|": du.max(), "time median [us]": np.median(df["time_us"]),
+                       "time p95 [us]": np.percentile(df["time_us"], 95)}
+    return pd.DataFrame(rows).T
+
+
+def plot_replay(replays: dict, sim: Simulation, show_phases: bool = True, floor: float = 1e-6,
+                save_dir: str = None, show: bool = True) -> None:
+    """Torque error of every allocator along the replayed run (log scale, values below floor drawn at floor)."""
+    first = next(iter(replays.values()))
+    plot_cartesian(title=f"Torque error, same inputs ({sim.title})", x=first["t"].to_numpy(),
+                   y=[np.maximum(df["torque_err"].to_numpy(), floor) for df in replays.values()],
+                   labels=list(replays), x_label="Time [ms]", y_label=r"$|\tau_0 + K u - \tau_{req}|$ [Nm]",
+                   log_y=True, spans=_spans(sim, show_phases), save_path=_file(save_dir, "replay_torque_error"),
+                   show=show)
+
+
 # ----- plots -----
 def plot_angles(sims, title: str = None, show_phases: bool = True, t_min: float = None, t_max: float = None,
                 save_dir: str = None, show: bool = True) -> None:

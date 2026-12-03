@@ -1,9 +1,9 @@
+import time
+
 import keras
 import numpy as np
 
-from src.lut.lut import Lut
-from src.nn.nn import NeuralNetwork, INPUT_NAMES, grid_inputs
-from src.nn.nn_preprocessing import NnPreprocessing
+from src.nn.nn import NeuralNetwork
 
 HIDDEN_FUNCTION = {
     "relu": keras.activations.relu,
@@ -11,10 +11,6 @@ HIDDEN_FUNCTION = {
     "tanh": keras.activations.tanh,
     "silu": keras.activations.silu,
     "sigmoid": keras.activations.sigmoid,
-}
-
-OUTPUT_FUNCTION = {
-    "linear": keras.activations.linear,  # u_raw = W·h + b
 }
 
 
@@ -26,148 +22,111 @@ class LearningRateLogger(keras.callbacks.Callback):
         self.values = []
 
     def on_epoch_end(self, epoch, logs=None):
-        lr = self.model.optimizer.learning_rate          # with a schedule: value at the current step
+        lr = self.model.optimizer.learning_rate
         self.values.append(float(keras.ops.convert_to_numpy(lr)))
 
 
+class TrainingData(keras.utils.PyDataset):
+    """Shuffled batches (features, [u | K]): K is stored once per state and copied only into the batch."""
+
+    def __init__(self, X, u, K, state, batch_size: int, seed: int, **kwargs):
+        super().__init__(**kwargs)
+        self.X, self.u, self.state = X, u, state
+        self.K = K.reshape(len(K), -1).astype("float32")
+        self.batch_size = batch_size
+        self.rng = np.random.default_rng(seed)
+        self.order = self.rng.permutation(len(X))
+
+    def __len__(self) -> int:
+        return int(np.ceil(len(self.X) / self.batch_size))
+
+    def __getitem__(self, i):
+        rows = self.order[i * self.batch_size:(i + 1) * self.batch_size]
+        return self.X[rows], np.concatenate([self.u[rows], self.K[self.state[rows]]], axis=1)
+
+    def on_epoch_end(self):
+        self.order = self.rng.permutation(len(self.X))
+
+
+def losses(n: int, M: int, torque_weight: float) -> tuple:
+    """loss = MSE(u_raw, u) + torque_weight * MSE(K·(clip(u_raw) - u)) [Nm^2]; y = [u | K flattened]."""
+    ops = keras.ops
+
+    def u_mse(y, u_raw):
+        return ops.mean(ops.square(u_raw - y[:, :M]))
+
+    def torque_mse(y, u_raw):
+        K = ops.reshape(y[:, M:], (-1, n, M))
+        du = ops.clip(u_raw, 0.0, 1.0) - y[:, :M]
+        return ops.mean(ops.square(ops.sum(K * du[:, None, :], axis=-1)))
+
+    def loss(y, u_raw):
+        return u_mse(y, u_raw) + torque_weight * torque_mse(y, u_raw)
+
+    return loss, u_mse, torque_mse
+
+
 class NnGenerator:
-    def __init__(self, lut: Lut):
-        self.lut = lut
-        self.n_outputs = lut.activations.shape[-1]      # one u per muscle
+    """Builds the MLP and trains it. Every call of train continues from the current weights, so the same
+    network can be trained in rounds on a growing dataset (active learning)."""
 
-        # training data, prepared once for all the networks of this generator
-        self.x = grid_inputs(lut)                                      # dict of (N, 1), physical units
-        self.y = lut.activations.reshape(-1, self.n_outputs).astype("float32")   # target u <- act of the LUT
-                                                                       # (static hypothesis: act = u)
-        # structure (set by define_structure_nn)
-        self.num_hidden_layers = None
-        self.hidden_units = None
-        self.hidden_function = None
-        self.output_function = None
-        self.seed = None
-
-        # models with shared weights (set by define_structure_nn, used once by train_nn)
-        self.train_model = None     # output u_raw: trained with the loss
-        self.model = None           # output u = clip(u_raw, 0, 1): goes in the NeuralNetwork
-
-        # last network produced
+    def __init__(self, preprocessing, muscle_names: list):
+        self.pre = preprocessing
+        self.muscle_names = list(muscle_names)
         self.nn = None
 
-    # ----- define -----
-    def define_structure_nn(self,
-                            num_hidden_layers: int,
-                            hidden_units: int,
-                            hidden_function: str = "relu",
-                            output_function: str = "linear",
-                            seed: int = 42) -> None:
-        hidden_function = hidden_function.lower()
-        output_function = output_function.lower()
+    def define_structure_nn(self, num_hidden_layers: int, hidden_units: int, hidden_function: str = "relu",
+                            seed: int = 42, nn_name: str = "nn") -> NeuralNetwork:
         if hidden_function not in HIDDEN_FUNCTION:
             raise ValueError(f"hidden_function must be one of {list(HIDDEN_FUNCTION)}, got '{hidden_function}'")
-        if output_function not in OUTPUT_FUNCTION:
-            raise ValueError(f"output_function must be one of {list(OUTPUT_FUNCTION)}, got '{output_function}'")
-
-        self.num_hidden_layers = num_hidden_layers
-        self.hidden_units = hidden_units
-        self.hidden_function = hidden_function
-        self.output_function = output_function
-        self.seed = seed
         keras.utils.set_random_seed(seed)       # same seed -> same initial weights
-
-        # inputs in physical units
-        inputs = {name: keras.Input(shape=(1,), name=name) for name in INPUT_NAMES}
-
-        # pre-processing: constants read once from the LUT and saved inside the model
-        preprocessing = NnPreprocessing.from_lut(self.lut, name="preprocessing")
-        features, _ = preprocessing([inputs[name] for name in INPUT_NAMES])
-
-        # hidden layers ("activation" is the name Keras gives to the neuron function)
-        h = features
+        inputs = keras.Input(shape=(self.pre.n_features,), name="features")
+        h = inputs
         for i in range(num_hidden_layers):
-            h = keras.layers.Dense(hidden_units, activation=HIDDEN_FUNCTION[hidden_function],
-                                   name=f"hidden_{i}")(h)
+            h = keras.layers.Dense(hidden_units, activation=HIDDEN_FUNCTION[hidden_function], name=f"hidden_{i}")(h)
+        u_raw = keras.layers.Dense(len(self.muscle_names), name="u_raw")(h)      # linear: clip outside
 
-        # output layer: the network is trained on u_raw, the controller uses u
-        u_raw = keras.layers.Dense(self.n_outputs, activation=OUTPUT_FUNCTION[output_function],
-                                   name="u_raw")(h)
-        u = keras.layers.ReLU(max_value=1.0, name="u")(u_raw)   # = clip(u_raw, 0, 1)
+        structure = dict(num_hidden_layers=num_hidden_layers, hidden_units=hidden_units,
+                         hidden_function=hidden_function, seed=seed)
+        self.nn = NeuralNetwork(nn_name, keras.Model(inputs, u_raw), self.pre, self.muscle_names, structure)
+        print(f"Structure: {num_hidden_layers} x {hidden_units} '{hidden_function}', "
+              f"{self.pre.n_features} features -> {len(self.muscle_names)} outputs ({self.nn.num_parameters} param)")
+        return self.nn
 
-        self.train_model = keras.Model(inputs, u_raw, name="train_model")
-        self.model = keras.Model(inputs, u, name="model")
+    def train(self, dataset, epochs: int, batch_size: int, learning_rate: float, lr_final_factor: float = 1e-2,
+              torque_weight: float = 1e-3, verbose: int = 2, round_: int = None) -> NeuralNetwork:
+        """Train on every sample of dataset, from the current weights: new Adam, cosine decay of the learning
+        rate from learning_rate to learning_rate * lr_final_factor. The epochs are logged with round_
+        (default: the last round of the dataset)."""
+        if self.nn is None:
+            raise RuntimeError("No network: call define_structure_nn() first")
+        start = time.perf_counter()
+        round_ = int(dataset.rounds.max()) if round_ is None else round_
+        theta, theta_dot, _, _ = dataset.sample_states()
+        X, _ = self.pre.features(dataset.W, theta, theta_dot, dataset.tau)
+        data = TrainingData(X, dataset.u, dataset.K, dataset.state, batch_size, seed=len(self.nn.training))
 
-        print(f"Structure: {num_hidden_layers} hidden layers of {hidden_units} neurons, "
-              f"hidden function '{hidden_function}', output function '{output_function}' "
-              f"({self.model.count_params()} param).")
-
-    # ----- train -----
-    def train_nn(self,
-                 nn_name: str,
-                 epochs: int,
-                 batch_size: int,
-                 learning_rate: float,
-                 lr_final_factor: float = 1e-3,
-                 verbose: int = 2,
-                 print_result: bool = True) -> None:
-        """Train the structure defined by define_structure_nn with MSE on u_raw and a cosine decay of the
-        learning rate (learning_rate at the first step, learning_rate * lr_final_factor at the last one).
-        The trained network goes in self.nn. A structure is trained once: call define_structure_nn again
-        for the next network (same seed -> same initial weights)."""
-        if self.train_model is None:
-            raise RuntimeError("No structure to train: call define_structure_nn() first")
-
-        print(f"Training '{nn_name}' on {len(self.y)} rows for {epochs} epochs...\n")
-
-        steps_per_epoch = int(np.ceil(len(self.y) / batch_size))
-        schedule = keras.optimizers.schedules.CosineDecay(
-            initial_learning_rate=learning_rate,
-            decay_steps=epochs * steps_per_epoch,
-            alpha=lr_final_factor,
-        )
-
-        # loss on u_raw (no clip): the gradient never vanishes
-        self.train_model.compile(
-            optimizer=keras.optimizers.Adam(learning_rate=schedule),
-            loss="mse",
-            metrics=["mae"],
-        )
-
+        schedule = keras.optimizers.schedules.CosineDecay(learning_rate, decay_steps=epochs * len(data),
+                                                          alpha=lr_final_factor)
+        loss, u_mse, torque_mse = losses(self.pre.n_dofs, len(self.muscle_names), torque_weight)
+        self.nn.model.compile(optimizer=keras.optimizers.Adam(learning_rate=schedule), loss=loss,
+                              metrics=[u_mse, torque_mse])
         lr_logger = LearningRateLogger()
-        history = self.train_model.fit(
-            self.x, self.y,
-            epochs=epochs,
-            batch_size=batch_size,
-            shuffle=True,              # rows are sorted by W: mix them in every epoch
-            callbacks=[lr_logger],
-            verbose=verbose,
-        )
-        history = {k: [float(v) for v in values] for k, values in history.history.items()}
-        history["learning_rate"] = lr_logger.values
+        fit = self.nn.model.fit(data, epochs=epochs, callbacks=[lr_logger], verbose=verbose).history
+        self.nn.sync_weights()                  # the numpy forward pass uses the new weights
 
-        self.nn = NeuralNetwork(nn_name=nn_name,
-                                model=self.model,
-                                lut_name=self.lut.lut_name,
-                                p=self.lut.p,
-                                muscles_names=list(self.lut.muscles_names),
-                                num_hidden_layers=self.num_hidden_layers,
-                                hidden_units=self.hidden_units,
-                                hidden_function=self.hidden_function,
-                                output_function=self.output_function,
-                                seed=self.seed,
-                                epochs=epochs,
-                                batch_size=batch_size,
-                                learning_rate=learning_rate,
-                                lr_final_factor=lr_final_factor,
-                                history=history)
-        self.nn.train_metrics = self.nn.evaluate(self.lut)
-
-        # the trained weights now belong to self.nn: the next network needs a new structure
-        self.train_model = None
-        self.model = None
-
-        if print_result:
-            m = self.nn.train_metrics
-            print(f"\nTraining finished: final loss {history['loss'][-1]:.3e}")
-            print(f"RMSE {m['rmse']:.4f} | max |err| {m['max_error']:.4f} | R2 {m['r2']:.4f} | "
-                f"FIT {m['fit_pct']:.2f} %")
-            print(f"Torque error: mean {m['torque_err_mean_Nm']:.3f} Nm | p95 {m['torque_err_p95_Nm']:.3f} Nm | "
-                f"max {m['torque_err_max_Nm']:.3f} Nm")
+        # history: epochs numbered across all the calls
+        h = self.nn.history
+        first = len(h.get("epoch", [])) + 1
+        new = {"epoch": list(range(first, first + epochs)), "round": [round_] * epochs,
+               **{k: [float(v) for v in fit[k]] for k in ("loss", "u_mse", "torque_mse")},
+               "learning_rate": lr_logger.values}
+        for key, values in new.items():
+            h.setdefault(key, []).extend(values)
+        self.nn.training.append(dict(round=round_, samples=len(dataset), epochs=epochs,
+                                     batch_size=batch_size, learning_rate=learning_rate,
+                                     lr_final_factor=lr_final_factor, torque_weight=torque_weight,
+                                     seconds=round(time.perf_counter() - start, 1)))
+        print(f"Trained on {len(dataset)} samples, {epochs} epochs: final loss {h['loss'][-1]:.3e} "
+              f"({time.perf_counter() - start:.0f} s)")
+        return self.nn

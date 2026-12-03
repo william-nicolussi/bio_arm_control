@@ -1,4 +1,5 @@
 import itertools
+import time
 from collections import deque
 
 import mujoco
@@ -203,6 +204,34 @@ class Simulation:
         row["stopped at [ms]"] = valid["t"].iloc[-1] if len(valid) < len(self.data) else np.nan
         return row
 
+    def replay(self, allocator) -> pd.DataFrame:
+        """allocator fed open loop with the inputs logged in this run (W, angles, velocities, tau_req): the same
+        inputs for every allocator, so only the allocation differs. Per step: u, the torque error
+        |tau_0 + K·u - tau_req| [Nm] with tau_0, K of the arm (MuJoCo), rho and the time of the call [us].
+        On saturated steps the error is the part of tau_req out of reach, for every allocator."""
+        get_activations = allocator.get_activations if hasattr(allocator, "get_activations") else allocator
+        valid = self.data.dropna(subset=[f"theta_{d}" for d in self.arm.dof_names])
+        theta, theta_dot, tau_req = (valid[[f"{name}_{d}" for d in self.arm.dof_names]].to_numpy()
+                                     for name in ("theta", "theta_dot", "tau_req"))
+        W = self.params["W"]
+        get_activations(W, theta[0], theta_dot[0], tau_req[0])          # first call: compilation, not timed
+        u = np.empty((len(valid), self.arm.n_muscles))
+        error, rho, time_us = (np.empty(len(valid)) for _ in range(3))
+        for k in range(len(valid)):
+            start = time.perf_counter()
+            u[k] = np.asarray(get_activations(W, theta[k], theta_dot[k], tau_req[k])).reshape(-1)
+            time_us[k] = 1e6 * (time.perf_counter() - start)
+            rho[k] = (getattr(allocator, "last", None) or {}).get("rho", np.nan)
+            tau_0, K = self.arm.get_tau0_K(theta[k], theta_dot[k])
+            error[k] = np.linalg.norm(tau_0 + K @ u[k] - tau_req[k])
+        df = pd.DataFrame(u, columns=[f"u_{m}" for m in self.arm.muscle_names])
+        df.insert(0, "t", valid["t"].to_numpy())
+        df.insert(1, "phase", valid["phase"].to_numpy())
+        df.insert(2, "torque_err", error)
+        df.insert(3, "rho", rho)
+        df.insert(4, "time_us", time_us)
+        return df
+
     @property
     def params_title(self) -> str:
         p = self.params
@@ -332,3 +361,10 @@ def pid_grid_search(model: mujoco.MjModel, arm, allocator, W: float, traj, K_P_v
         print(f"\r{i}/{len(combos)}", end="")
     print()
     return pd.DataFrame(rows).sort_values("rms", na_position="last").reset_index(drop=True)
+
+
+def closed_loop_poles(I: float, b: float, K_P: float, K_I: float, K_D: float, T_a: float) -> np.ndarray:
+    """Poles of 1 + C G = 0 for one DoF: G = 1 / ((I s^2 + b s)(1 + s T_a)), C = K_P + K_I/s + K_D s,
+    gains per degree as in Simulation.run."""
+    den = np.polymul(np.polymul([1, 0], [I, b, 0]), [T_a, 1])
+    return np.roots(np.polyadd(den, np.rad2deg([K_D, K_P, K_I])))

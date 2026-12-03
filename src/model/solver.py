@@ -1,7 +1,7 @@
 import numpy as np
 from numba import njit
 
-from src.lut.cost_function import u_from_y, u_rest
+from src.model.cost_function import u_from_y, u_rest
 
 
 # ----- numba -----
@@ -149,8 +149,60 @@ def _boundary_activations(tau_0, K, point, W, p, tol, max_iter) -> np.ndarray:
     return u
 
 
+@njit
+def _saturate(tau_0, K, tau_ref, rho_max):
+    """tau_ref moved back to rho_max along the ray from the centre c of the zonotope, if beyond it."""
+    rho = _boundary_distance(tau_0, K, tau_ref)
+    if rho < rho_max:
+        return tau_ref.copy(), rho
+    c = tau_0 + 0.5 * K.sum(axis=1)
+    return c + (tau_ref - c) * (rho_max / rho), rho
+
+
+@njit
+def torque_coordinates(tau_0, K, tau_ref, rho_max):
+    """Coordinates of N torques in their zonotopes, after the saturation at rho_max:
+    z = rho d / |d| (N, n), d = tau - c, |z| = min(rho, rho_max). Also rho of tau_ref (N,).
+    tau_0 (N, n), K (N, n, M), tau_ref (N, n)."""
+    N, n = tau_ref.shape
+    z = np.zeros((N, n))
+    rho_ref = np.empty(N)
+    for k in range(N):
+        target, rho = _saturate(tau_0[k], K[k], tau_ref[k], rho_max)
+        d = target - tau_0[k] - 0.5 * K[k].sum(axis=1)
+        norm = np.sqrt(np.sum(d ** 2))
+        if norm > 0.0:
+            z[k] = min(rho, rho_max) * d / norm
+        rho_ref[k] = rho
+    return z, rho_ref
+
+
+@njit
+def torque_from_coordinates(tau_0, K, z):
+    """Inverse of torque_coordinates: the torques (N, n) with coordinates z (N, n), |z| <= 1."""
+    N, n = z.shape
+    tau = np.empty((N, n))
+    for k in range(N):
+        c = tau_0[k] + 0.5 * K[k].sum(axis=1)
+        r = np.sqrt(np.sum(z[k] ** 2))
+        if r == 0.0:
+            tau[k] = c
+        else:
+            d = z[k] / r
+            tau[k] = c + d * (r / _boundary_distance(tau_0[k], K[k], c + d))
+    return tau
+
+
+def saturate_torque(tau_0, K, tau_ref, rho_max: float) -> tuple:
+    """tau_ref beyond rho_max is moved back to rho_max along the ray from the centre of the zonotope.
+    Returns (tau_target, rho of tau_ref, saturated)."""
+    tau_target, rho = _saturate(tau_0, K, tau_ref, float(rho_max))
+    return tau_target, rho, rho >= rho_max
+
+
 class OnlineSolver:
-    """Activations from (state, tau_ref) at run time: Arm gives tau_0 and K, the dual Newton gives u."""
+    """Activations from (state, tau_ref) at run time: arm gives tau_0 and K, the dual Newton gives u.
+    arm: anything with n_dofs and get_tau0_K(theta, theta_dot), e.g. Arm (MuJoCo) or MuscleMap (tables)."""
 
     def __init__(self, arm, p_value: float, rho_max: float = 1.0, tol: float = 1e-9, max_iter: int = 100):
         if arm.n_dofs not in (1, 2):
@@ -172,13 +224,7 @@ class OnlineSolver:
         K = np.ascontiguousarray(K, dtype=np.float64)
         tau_ref = np.ascontiguousarray(tau_ref, dtype=np.float64).reshape(len(tau_0))
 
-        rho = _boundary_distance(tau_0, K, tau_ref)
-        saturated = rho >= self.rho_max
-        tau_target = tau_ref
-        if saturated:
-            c = tau_0 + 0.5 * K.sum(axis=1)
-            tau_target = c + (tau_ref - c) * (self.rho_max / rho)
-
+        tau_target, rho, saturated = saturate_torque(tau_0, K, tau_ref, self.rho_max)
         if saturated and self.rho_max >= 1.0:       # on the boundary: no Newton (lambda would be infinite)
             u = _boundary_activations(tau_0, K, tau_target, float(W), self.p_value, self.tol, self.max_iter)
             lam, it, res = np.full(len(tau_0), np.nan), 0, float(np.linalg.norm(tau_0 + K @ u - tau_target))

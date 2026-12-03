@@ -12,3 +12,4 @@ jupyter
 imageio
 imageio-ffmpeg
 ipywidgets
+networkx>=3.0
