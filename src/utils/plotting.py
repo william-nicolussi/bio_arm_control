@@ -273,6 +273,52 @@ def plot_xy(title: str, curves: list, labels: list = None, colors: list = None, 
     _finish(fig, save_path, show)
 
 
+def plot_scatter(title: str, x: list, y: list, labels: list = None, x_label: str = "", y_label: str = "",
+                 log_y: bool = False, point_size: float = 4, alpha: float = 0.4,
+                 save_path: str = None, show: bool = True) -> None:
+    """One cloud of points per series: x = [x_0, x_1, ...], y = [y_0, y_1, ...], colours C0, C1, ..."""
+    labels = labels if labels is not None else [None] * len(x)
+    fig, ax = plt.subplots(figsize=(9, 5), layout="constrained")
+    for s, (xs, ys, label) in enumerate(zip(x, y, labels)):
+        ax.scatter(xs, ys, s=point_size, alpha=alpha, linewidths=0, color=f"C{s}", label=label)
+    ax.set_title(title)
+    ax.set_xlabel(x_label)
+    ax.set_ylabel(y_label)
+    if log_y:
+        ax.set_yscale("log")
+    ax.grid(True, which="both", alpha=0.3)
+    if any(label is not None for label in labels):
+        legend = fig.legend(loc="outside lower center", ncol=len(x), markerscale=4, frameon=False)
+        for handle in legend.legend_handles:
+            handle.set_alpha(1.0)
+    _finish(fig, save_path, show)
+
+
+def plot_graph(title: str, positions: dict, edges: list, node_colors: dict = None, label_edges: bool = True,
+               figsize=(10, 6), save_path: str = None, show: bool = True) -> None:
+    """Nodes at positions {name: (x, y)} with their names; edges [(a, b, weight)]: line width proportional to
+    the weight, written at the middle of the edge if label_edges. Names left of the nodes in the left half."""
+    fig, ax = plt.subplots(figsize=figsize, layout="constrained")
+    largest = max((w for _, _, w in edges), default=1.0) or 1.0
+    for a, b, w in edges:
+        (xa, ya), (xb, yb) = positions[a], positions[b]
+        ax.plot([xa, xb], [ya, yb], color="0.55", lw=0.5 + 4.5 * w / largest, alpha=0.7, zorder=1)
+        if label_edges:
+            ax.text((xa + xb) / 2, (ya + yb) / 2, f"{w:g}", fontsize=8, ha="center", va="center",
+                    bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none"), zorder=3)
+    xs = np.array([x for x, _ in positions.values()])
+    middle = 0.5 * (xs.min() + xs.max())
+    for name, (x, y) in positions.items():
+        ax.scatter(x, y, s=60, color=(node_colors or {}).get(name, "C0"), zorder=2)
+        left = x < middle and len(set(xs)) > 1
+        ax.text(x + (-0.03 if left else 0.03), y, name, fontsize=9, va="center", ha="right" if left else "left",
+                zorder=3)
+    ax.set_title(title)
+    ax.set_axis_off()
+    ax.margins(x=0.25, y=0.08)
+    _finish(fig, save_path, show)
+
+
 def plot_images(title: str, images: list, subplot_titles: list = None, ncols: int = None,
                 image_width_in: float = 4.5, save_path: str = None, show: bool = True) -> None:
     """Images (H, W, 3) side by side, without axes: e.g. renderings of MuJoCo from several cameras."""

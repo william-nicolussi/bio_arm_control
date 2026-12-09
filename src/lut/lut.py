@@ -6,7 +6,7 @@ import xarray as xr
 from scipy.interpolate import RegularGridInterpolator
 from src.utils.metrics import compute_metrics, evaluate_grid
 from src.utils.plotting import plot_cartesian, plot_heatmaps, plot_parity
-from src.lut.cost_function import cost_terms, cost_i, cost_total, u_rest
+from src.model.cost_function import cost_terms, cost_i, cost_total, u_rest
 
 # Lut attribute -> name inside the .nc file
 NAMES = {"w": "W",

@@ -33,15 +33,31 @@ def compute_metrics(u_target: np.ndarray, u_pred: np.ndarray) -> dict:
     }
 
 
-def torque_metrics(lut, u: np.ndarray) -> dict:
-    """Torque error |tau_0 + K·u - tau_ref| [Nm] of u (n_W, A, V, T, M) at every grid point of lut.
-    Points where u is not finite (e.g. not interpolable) are excluded."""
-    torque = lut.tau_0[None, :, None, None] + np.einsum("avm,wavtm->wavt", lut.k, u)
-    error = np.abs(torque - lut.tau[None, :, :, :])
-    error = error[np.isfinite(error)]
+def torque_summary(error) -> dict:
+    """Mean, p95 and max of a torque error [Nm]; non-finite values are excluded."""
+    error = np.asarray(error)[np.isfinite(error)]
     return {"torque_err_mean_Nm": float(np.mean(error)),
             "torque_err_p95_Nm": float(np.percentile(error, 95)),
             "torque_err_max_Nm": float(np.max(error))}
+
+
+def torque_metrics(lut, u: np.ndarray) -> dict:
+    """Torque error |tau_0 + K·u - tau_ref| [Nm] of u (n_W, A, V, T, M) at every grid point of lut."""
+    torque = lut.tau_0[None, :, None, None] + np.einsum("avm,wavtm->wavt", lut.k, u)
+    return torque_summary(np.abs(torque - lut.tau[None, :, :, :]))
+
+
+def torque_errors(K, u_pred, u_target) -> np.ndarray:
+    """|K·(u_pred - u_target)| [Nm] per sample, norm over the DoFs: the torque error of u_pred when u_target
+    gives the target torque. K (N, n, M), u (N, M)."""
+    return np.linalg.norm(np.einsum("knm,km->kn", K, u_pred - u_target), axis=1)
+
+
+def evaluate_samples(u_pred, u_target, K) -> dict:
+    """Errors on u and torque error of u_pred (N, M) against the solver u_target."""
+    metrics = compute_metrics(u_target, u_pred)
+    metrics.update(torque_summary(torque_errors(K, u_pred, u_target)))
+    return metrics
 
 
 def evaluate_grid(u_pred: np.ndarray, lut) -> dict:

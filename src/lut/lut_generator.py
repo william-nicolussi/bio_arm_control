@@ -5,7 +5,7 @@ import numpy as np
 
 from numba import njit
 from src.lut.lut import Lut
-from src.lut.cost_function import u_from_y, cost_total, cost_derivative
+from src.model.cost_function import u_from_y, cost_total, cost_derivative
 
 # No cache=True: numba's cache does not see changes in cost_function.py, and would keep the old cost
 

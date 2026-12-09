@@ -2,7 +2,7 @@ import itertools
 import numpy as np
 
 from scipy.interpolate import interp1d
-from src.lut.cost_function import cost_terms, u_rest
+from src.model.cost_function import cost_terms, u_rest
 from src.utils.plotting import plot_cartesian
 
 AXES = ("angle", "velocity", "torque_norm")
