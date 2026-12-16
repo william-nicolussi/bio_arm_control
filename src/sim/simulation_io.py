@@ -6,32 +6,31 @@ import numpy as np
 import pandas as pd
 
 from src.sim.simulation import Simulation
-from src.sim.trajectory import Trajectory
-from src.utils.plotting import plot_cartesian, plot_panels, plot_xy
+from src.sim.trajectory import HAND_VIEWS, Trajectory, hand_panels
+from src.utils.plotting import plot_cartesian, plot_panels, plot_xy_panels
 
 
 # ----- names -----
 def simulation_path(root: str, traj_name: str, theta_start_deg, theta_end_deg, W: float, p: float,
-                    K_P, K_I, K_D, delay_ms: float = 0.0, feedforward: bool = False) -> str:
+                    K_P, K_I, K_D, delay_ms: float = 0.0, feedforward: bool = False, *, arm_type: str = None) -> str:
     """Folder of an experiment from its parameters: the notebook that simulates and the one that visualizes find
     the same folder. Angles and gains: a number or one per DoF. traj_name: Trajectory.name, e.g. "minjerk_500ms",
-    "step", "cartesian_500ms"."""
+    "step", "cartesian_500ms". arm_type (keyword only): a subfolder of root, e.g. "planar" or "spatial"."""
     folder = f"{traj_name}_{_u(theta_start_deg)}_to_{_u(theta_end_deg)}deg"
     name = f"W_{W:g}_p_{p:g}_KP_{_u(K_P)}_KI_{_u(K_I)}_KD_{_u(K_D)}"
     if delay_ms > 0:
         name += f"_delay_{delay_ms:g}ms"
     if feedforward:
         name += "_ff"
-    return os.path.join(root, folder, name).replace("\\", "/")
+    return os.path.join(root, arm_type or "", folder, name).replace("\\", "/")
 
 
-def experiment_path(sims, root: str) -> str:
+def experiment_path(sims, root: str, arm_type: str = None) -> str:
     """simulation_path with the trajectory and the parameters of the simulations."""
     first = _first(sims)
     p, traj = first.params, first.traj
     return simulation_path(root, traj.name, traj.theta_start_deg, traj.theta_end_deg, p["W"], p["p"],
-                           p["K_P"], p["K_I"], p["K_D"], p["delay_ms"], p["feedforward"])
-
+                           p["K_P"], p["K_I"], p["K_D"], p["delay_ms"], p["feedforward"], arm_type=arm_type)
 
 # ----- save / load -----
 def save_simulations(sims, save_path: str, allocators: dict = None) -> None:
@@ -134,7 +133,7 @@ def plot_angles(sims, title: str = None, show_phases: bool = True, t_min: float 
     plot_panels(title=title or f"Joint angles ({_title(sims)})", x=first.t[rows], y=y,
                 labels=[r"$\theta_d$"] + list(sims), subplot_titles=list(dofs),
                 colors=["k"] + [f"C{s}" for s in range(len(sims))], linestyles=["--"] + ["-"] * len(sims),
-                x_label="Time [ms]", y_label="Angle [deg]", ncols=min(2, len(dofs)), panel_size=_panel_size(len(dofs)),
+                x_label="Time [ms]", y_label="Angle [deg]", ncols=1, panel_size=_panel_size(len(dofs)),
                 spans=_spans(first, show_phases, t_min, t_max), save_path=_file(save_dir, "angles", t_min, t_max), show=show)
 
 
@@ -161,8 +160,7 @@ def plot_torques(sims, title: str = None, joint_passive: bool = False, show_phas
         legend.append(("muscles + joint damping", ":"))
     plot_panels(title=title or f"Torques ({_title(sims)})", x=first.t[rows], y=y, labels=labels,
                 subplot_titles=list(dofs), colors=colors, linestyles=linestyles, linestyle_legend=legend,
-                x_label="Time [ms]", y_label="Torque [Nm]", ncols=min(2, len(dofs)), panel_size=_panel_size(len(dofs)),
-                spans=_spans(first, show_phases, t_min, t_max), save_path=_file(save_dir, "torques", t_min, t_max), show=show)
+                x_label="Time [ms]", y_label="Torque [Nm]", ncols=1, panel_size=_panel_size(len(dofs)),spans=_spans(first, show_phases, t_min, t_max), save_path=_file(save_dir, "torques", t_min, t_max), show=show)
 
 
 def plot_activations(sims, title: str = None, state: bool = False, show_phases: bool = True,
@@ -184,18 +182,18 @@ def plot_activations(sims, title: str = None, state: bool = False, show_phases: 
 
 
 def plot_hand_path(sims, title: str = None, save_dir: str = None, show: bool = True) -> None:
-    """Top view of the hand: the reference and the hand of every allocator."""
+    """The hand from above (and from the front with 3 DoFs): the reference and the hand of every allocator."""
     sims = _as_dict(sims)
     first = _first(sims)
+    n = first.traj.n_dofs
     reference = first.hand_d * 100
-    curves = [(reference[:, 0], reference[:, 1])] + [(sim.hand[:, 0] * 100, sim.hand[:, 1] * 100)
-                                                      for sim in sims.values()]
-    plot_xy(title=title or f"Hand path, top view ({_title(sims)})", curves=curves,
-            labels=["reference (hand at theta_d)"] + list(sims),
-            colors=["k"] + [f"C{s}" for s in range(len(sims))], linestyles=["--"] + ["-"] * len(sims),
-            points=[(*reference[0], "s", "k"), (*reference[-1], "o", "C2")],
-            x_label="Right [cm] (from the shoulder)", y_label="Forward [cm] (from the shoulder)",
-            save_path=_file(save_dir, "hand_path"), show=show)
+    views = " and ".join(view for view, _, _ in HAND_VIEWS[:n - 1])
+    plot_xy_panels(title=title or f"Hand path, {views} view ({_title(sims)})",
+                   panels=hand_panels(n, [reference] + [sim.hand * 100 for sim in sims.values()],
+                                      [(reference[0], "s", "k"), (reference[-1], "o", "C2")]),
+                   labels=["reference (hand at theta_d)"] + list(sims),
+                   colors=["k"] + [f"C{s}" for s in range(len(sims))], linestyles=["--"] + ["-"] * len(sims),
+                   save_path=_file(save_dir, "hand_path"), show=show)
 
 
 def plot_hand_speed(sims, title: str = None, show_phases: bool = True, save_dir: str = None,
@@ -211,19 +209,22 @@ def plot_hand_speed(sims, title: str = None, show_phases: bool = True, save_dir:
 
 def plot_hand_error(sims, title: str = None, show_phases: bool = True, save_dir: str = None,
                     show: bool = True) -> None:
-    """Distance of the hand from the reference: in the plane (solid) and in height (dotted). The reference is
-    the hand at theta_d, with its own height: the plane of the arm is not exactly flat."""
+    """Distance of the hand from the reference. Planar arm: in the plane (solid) and in height (dotted); the
+    reference is the hand at theta_d, with its own height: the plane of the arm is not exactly flat.
+    Spatial arm: in space."""
     sims = _as_dict(sims)
     first = _first(sims)
+    planar = first.traj.n_dofs == 2
     y, labels, colors, linestyles = [], [], [], []
     for s, (label, sim) in enumerate(sims.items()):
-        y += [sim.hand_error_mm(), sim.vertical_error_mm()]
-        labels += [label, None]
-        colors += [f"C{s}"] * 2
-        linestyles += ["-", ":"]
+        y += [sim.hand_error_mm(), sim.vertical_error_mm()] if planar else [sim.hand_error_mm()]
+        labels += [label, None] if planar else [label]
+        colors += [f"C{s}"] * (2 if planar else 1)
+        linestyles += ["-", ":"] if planar else ["-"]
+    legend = ([("error in the plane", "-"), ("vertical error (z - z reference)", ":")] if planar
+              else [("error in space", "-")])
     plot_cartesian(title=title or f"Hand error ({_title(sims)})", x=first.t, y=y, labels=labels, colors=colors,
-                   linestyles=linestyles, linestyle_legend=[("error in the plane", "-"),
-                                                            ("vertical error (z - z reference)", ":")],
+                   linestyles=linestyles, linestyle_legend=legend,
                    x_label="Time [ms]", y_label="[mm]", spans=_spans(first, show_phases),
                    save_path=_file(save_dir, "hand_error"), show=show)
 
@@ -270,8 +271,7 @@ def _spans(sim: Simulation, show_phases: bool, t_min: float = None, t_max: float
 
 
 def _panel_size(n_panels: int) -> tuple:
-    return (9.0, 4.0) if n_panels == 1 else (5.0, 2.8)
-
+    return (9.0, 4.0) if n_panels == 1 else (9.0, 2.5)
 
 def _file(save_dir: str, name: str, t_min: float = None, t_max: float = None) -> str:
     if save_dir is None:

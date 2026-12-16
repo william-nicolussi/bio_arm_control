@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 from minjerk_dynamics import generate_trajectory
 
-from src.utils.plotting import plot_images, plot_stacked, plot_xy, values_text
+from src.utils.plotting import plot_images, plot_stacked, plot_xy_panels, values_text
 from src.utils.rendering import render_postures, view_camera
 
 # defaults of near-nes/controller (config/core_models.py, SimulationParams)
@@ -15,6 +15,11 @@ TIME_POST_MS = 200.0   # time_grasp + time_post
 PHASES = ("prep", "move", "locked", "post", "hold")
 PHASE_COLORS = {"prep": "tab:gray", "move": "tab:green", "locked": "tab:blue",
                 "post": "tab:orange", "hold": "tab:purple"}
+
+# hand in the frame of the subject, from the shoulder (Arm.to_subject): with n DoFs the first n axes are
+# controlled (planar: right, forward; spatial: right, forward, up)
+HAND_AXES = ("right", "forward", "up")
+HAND_VIEWS = (("top", 0, 1), ("front", 0, 2))   # (view, horizontal axis, vertical axis) of the hand plots
 
 
 def phase_intervals(t: np.ndarray, phase: np.ndarray, dt: float) -> list:
@@ -29,6 +34,16 @@ def phase_intervals(t: np.ndarray, phase: np.ndarray, dt: float) -> list:
 def phase_spans(t: np.ndarray, phase: np.ndarray, dt: float) -> list:
     return [(t_start, t_end, name, PHASE_COLORS[name])
             for name, t_start, t_end in phase_intervals(t, phase, dt)]
+
+
+def hand_panels(n_dofs: int, paths: list, points: list = ()) -> list:
+    """Panels of plot_xy_panels for the hand: the top view, and the front view with 3 DoFs.
+    paths: (N, n) [cm] in the frame of the subject (HAND_AXES); points: [(position (n,), marker, color), ...]."""
+    return [dict(title=f"{view} view", curves=[(p[:, i], p[:, j]) for p in paths],
+                 points=[(q[i], q[j], marker, color) for q, marker, color in points],
+                 x_label=f"{HAND_AXES[i].capitalize()} [cm] (from the shoulder)",
+                 y_label=f"{HAND_AXES[j].capitalize()} [cm] (from the shoulder)")
+            for view, i, j in HAND_VIEWS[:n_dofs - 1]]
 
 
 class Trajectory:
@@ -50,13 +65,10 @@ class Trajectory:
         self.t = np.arange(len(self.phase)) * resolution_ms
 
         self.arm = arm
-        self.hand_d = None if hand is None else hand[:, :2]
-        self.hand_z = None if hand is None else hand[:, 2]
+        self.hand_d = hand                      # (N, 3) world x, y, z [m] of the hand at theta_d, or None
         if hand is not None:
-            start, end = arm.hand_position(self.theta_start_deg), arm.hand_position(self.theta_end_deg)
-            self.plane_z = start[2]
-            self.hand_start, self.hand_end = start[:2], end[:2]
-            self.hand_end_z = end[2]
+            self.hand_start = arm.hand_position(self.theta_start_deg)
+            self.hand_end = arm.hand_position(self.theta_end_deg)
 
     # ----- constructors -----
     @classmethod
@@ -67,8 +79,8 @@ class Trajectory:
                 arm=None) -> "Trajectory":
         """Minimum jerk of near-nes on every angle, same times: the DoFs start and stop together.
         theta_start_deg, theta_end_deg: a number (the elbow) or one value per DoF.
-        arm: checks the range of the angles and gives the names of the DoFs; with a hand (planar arm) the
-        trajectory has also hand_d, the hand at theta_d."""
+        arm: checks the range of the angles and gives the names of the DoFs; with a hand (planar or spatial arm)
+        the trajectory has also hand_d, the hand at theta_d."""
         start = np.atleast_1d(np.asarray(theta_start_deg, dtype=float))
         end = np.atleast_1d(np.asarray(theta_end_deg, dtype=float))
         dof_names = _check_arm(arm, start, end, dof_names)
@@ -120,10 +132,13 @@ class Trajectory:
     def cartesian(cls, arm, theta_start_deg, theta_end_deg, resolution_ms: float = RESOLUTION_MS,
                   time_prep_ms: float = TIME_PREP_MS, time_move_ms: float = TIME_MOVE_MS,
                   time_locked_ms: float = TIME_LOCKED_MS, time_post_ms: float = TIME_POST_MS) -> "Trajectory":
-        """Planar arm: angles -> hand (forward kinematics) -> straight line with the minimum-jerk profile of
-        near-nes -> angles (inverse kinematics). Only the hand has minimum jerk."""
-        if arm.n_dofs != 2 or not arm.has_hand:
-            raise ValueError("reaching in the plane needs the planar arm (2 DoFs and the hand)")
+        """Angles -> hand (forward kinematics) -> straight line with the minimum-jerk profile of near-nes ->
+        angles (inverse kinematics). Only the hand has minimum jerk. The line is in the first n world coordinates
+        of the hand: x, y with the planar arm (the height follows the plane of the arm), x, y, z with the spatial
+        arm."""
+        n = arm.n_dofs
+        if n not in (2, 3) or not arm.has_hand:
+            raise ValueError("cartesian reaching needs the hand and 2 DoFs (planar arm) or 3 (spatial arm)")
         start = np.asarray(theta_start_deg, dtype=float)
         end = np.asarray(theta_end_deg, dtype=float)
         _check_arm(arm, start, end)
@@ -131,8 +146,8 @@ class Trajectory:
         # profile s from 0 to 1, with the phases of near-nes
         s = cls.minjerk(0.0, 1.0, resolution_ms=resolution_ms, time_prep_ms=time_prep_ms,
                         time_move_ms=time_move_ms, time_locked_ms=time_locked_ms, time_post_ms=time_post_ms)
-        hand_start = arm.hand_position(start)[:2]
-        hand_d = hand_start + s.theta_d * (arm.hand_position(end)[:2] - hand_start)
+        hand_start = arm.hand_position(start)[:n]
+        hand_d = hand_start + s.theta_d * (arm.hand_position(end)[:n] - hand_start)
         theta = inverse_kinematics(arm, hand_d, start, s.t)
         _check_path(arm, theta, s.t)
 
@@ -189,20 +204,23 @@ class Trajectory:
 
     @property
     def hand_d_subject(self) -> np.ndarray:
-        """Reference of the hand (N, 2): (right, forward) [m] from the shoulder."""
-        return self.arm.to_subject(self.hand_d)
+        """Reference of the hand (N, n): its controlled coordinates (HAND_AXES) [m] from the shoulder."""
+        return self.arm.to_subject(self.hand_d)[:, :self.n_dofs]
 
     @property
     def distance_m(self) -> float:
-        """Distance [m] between the hand at the start and at the end."""
-        return float(np.linalg.norm(self.hand_end - self.hand_start))
+        """Distance [m] between the hand at the start and at the end, in its controlled coordinates."""
+        return float(np.linalg.norm((self.hand_end - self.hand_start)[:self.n_dofs]))
 
     def camera(self, view: str):
-        """Camera "top", "front" or "side" (rendering.view_camera) looking between the shoulder and the end of
-        the hand, at the height of the hand: the same for the views of the trajectory, the player and the video."""
-        lookat = [*(self.arm.shoulder_position()[:2] + self.hand_end) / 2, self.plane_z]
-        return view_camera(view, lookat, forward_xy=self.arm.subject_axes[1])
-
+        """Camera "top", "front" or "side" (rendering.view_camera) looking at the middle of the shoulder and the
+        whole path of the hand, far enough to keep them in the image: the same for the views of the trajectory,
+        the player and the video."""
+        points = np.vstack([self.arm.shoulder_position(), self.hand_d])
+        lo, hi = points.min(axis=0), points.max(axis=0)
+        return view_camera(view, (lo + hi) / 2, forward_xy=self.arm.subject_axes[1],
+                           radius=np.linalg.norm(hi - lo) / 2)
+    
     # ----- plot -----
     def plot(self, title: str = None, show_phases: bool = True, save_path: str = None, show: bool = True) -> None:
         """1 DoF: angle, velocity, acceleration. More DoFs: angle and velocity of each DoF, and the hand if any."""
@@ -213,31 +231,30 @@ class Trajectory:
             y = [*self.theta_d.T, *self.theta_d_dot.T]
             y_labels = [f"{d} [deg]" for d in self.dof_names] + [f"{d} [deg/s]" for d in self.dof_names]
         if self.hand_d is not None:
-            hand = self.hand_d_subject * 100
-            y = [hand[:, 0], hand[:, 1]] + y
-            y_labels = ["hand right [cm]", "hand forward [cm]"] + y_labels
+            y = [*(self.hand_d_subject * 100).T] + y
+            y_labels = [f"hand {axis} [cm]" for axis in HAND_AXES[:self.n_dofs]] + y_labels
         plot_stacked(title=title or f"{self.name}: {self.angles_text()}", x=self.t, y=y, y_labels=y_labels,
                      x_label="Time [ms]", spans=self.spans if show_phases else None,
                      save_path=save_path, show=show)
 
     def plot_hand(self, title: str = None, save_path: str = None, show: bool = True) -> None:
-        """Top view of the hand: its path when the angles follow theta_d, the start (square) and the end (circle).
-        minjerk: a curve; cartesian: the straight line; step: a jump, the line only joins the two points."""
+        """The hand from above (and from the front with 3 DoFs): its path when the angles follow theta_d, the
+        start (square) and the end (circle). minjerk: a curve; cartesian: the straight line; step: a jump, the
+        line only joins the two points."""
         hand = self.hand_d_subject * 100
-        plot_xy(title=title or f"Hand, top view ({self.name}: {self.angles_text()})",
-                curves=[(hand[:, 0], hand[:, 1])], labels=["hand at theta_d"], colors=["k"],
-                points=[(*hand[0], "s", "k"), (*hand[-1], "o", "C2")],
-                x_label="Right [cm] (from the shoulder)", y_label="Forward [cm] (from the shoulder)",
-                save_path=save_path, show=show)
+        views = " and ".join(view for view, _, _ in HAND_VIEWS[:self.n_dofs - 1])
+        plot_xy_panels(title=title or f"Hand, {views} view ({self.name}: {self.angles_text()})",
+                       panels=hand_panels(self.n_dofs, [hand], [(hand[0], "s", "k"), (hand[-1], "o", "C2")]),
+                       labels=["hand at theta_d"], colors=["k"], save_path=save_path, show=show)
 
     def plot_views(self, view=("top", "front"), postures: int = 3, model=None, height: int = 480,
                    width: int = 480, quality: str = "normal", title: str = None, save_path: str = None,
                    show: bool = True) -> None:
         """The arm in MuJoCo, from the same views of the player and the video: postures along the move phase
         (the first ones as ghosts, the last one solid) and the path of the hand (a dot every 10 ms, from dark to
-        green). model: for the rendering; None = arm.simulation_model(). Needs the hand (planar arm)."""
+        green). model: for the rendering; None = arm.simulation_model(). Needs the hand (planar or spatial arm)."""
         if self.hand_d is None:
-            raise ValueError("the views need the hand: build the trajectory with arm=arm (planar arm)")
+            raise ValueError("the views need the hand: build the trajectory with arm=arm (planar or spatial arm)")
         model = model if model is not None else self.arm.simulation_model(timestep_ms=self.resolution_ms)
         moving = np.flatnonzero(self.phase == "move") if np.any(self.phase == "move") else np.arange(len(self.t))
         rows = np.linspace(moving[0], moving[-1], max(postures, 2)).round().astype(int)
@@ -251,11 +268,10 @@ class Trajectory:
     def _path_markers(self) -> list:
         """Spheres for render_postures: the hand every 10 ms from dark to green, the start and the end."""
         every = max(1, int(round(10 / self.resolution_ms)))
-        path = np.column_stack([self.hand_d, self.hand_z])[::every]
+        path = self.hand_d[::every]
         green = np.array([0.1, 0.75, 0.2])
         markers = [(p, 0.006, (*(0.1 + (green - 0.1) * c), 1.0)) for p, c in zip(path, np.linspace(0, 1, len(path)))]
-        return markers + [((*self.hand_start, self.plane_z), 0.012, (0.05, 0.05, 0.05, 1.0)),
-                          ((*self.hand_end, self.hand_end_z), 0.014, (*green, 1.0))]
+        return markers + [(self.hand_start, 0.012, (0.05, 0.05, 0.05, 1.0)), (self.hand_end, 0.014, (*green, 1.0))]
 
     def angles_text(self) -> str:
         """e.g. "130° → 0°" or "[90, 0]° → [0, 90]°", for the titles."""
@@ -269,20 +285,23 @@ class Trajectory:
 
 # ----- kinematics -----
 def inverse_kinematics(arm, hand_d, theta_start_deg, t=None, tol: float = 1e-9) -> np.ndarray:
-    """Angles (N, 2) [deg] that put the hand at hand_d (N, 2) [m] (world x, y): Newton with warm start from the
-    previous step, finite-difference Jacobian of Arm.hand_position. With the elbow in [0, 130] deg there is one
-    posture for each point of the plane. The angles are not checked against the range of the arm (_check_path)."""
+    """Angles (N, n) [deg] that put the hand at hand_d (N, n) [m], its first n world coordinates (x, y or x, y, z):
+    Newton with warm start from the previous step, finite-difference Jacobian of Arm.hand_position. With the
+    elbow in [0, 130] deg there is one posture for each point of the plane (planar arm); with 3 DoFs the warm
+    start keeps the branch of the start posture. The angles are not checked against the range of the arm
+    (_check_path)."""
+    n = arm.n_dofs
     theta = np.asarray(theta_start_deg, dtype=float).copy()
     t = np.arange(len(hand_d)) if t is None else t
-    out = np.empty((len(hand_d), 2))
+    out = np.empty((len(hand_d), n))
     h = 1e-4   # [deg]
     for k, target in enumerate(hand_d):
         for _ in range(50):
-            err = target - arm.hand_position(theta)[:2]
+            err = target - arm.hand_position(theta)[:n]
             if np.linalg.norm(err) < tol:
                 break
-            J = np.column_stack([(arm.hand_position(theta + h * e)[:2] - arm.hand_position(theta - h * e)[:2])
-                                 / (2 * h) for e in np.eye(2)])
+            J = np.column_stack([(arm.hand_position(theta + h * e)[:n] - arm.hand_position(theta - h * e)[:n])
+                                 / (2 * h) for e in np.eye(n)])
             theta = theta + np.linalg.solve(J, err)
         else:
             raise RuntimeError(f"inverse kinematics did not converge at t = {t[k]:g} ms")

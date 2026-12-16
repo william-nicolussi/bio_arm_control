@@ -244,25 +244,40 @@ def plot_xy(title: str, curves: list, labels: list = None, colors: list = None, 
             save_path: str = None, show: bool = True) -> None:
     """Curves in a plane, each with its own x: curves = [(x, y), ...].
     points = [(x, y, marker, color), ...]: single markers (e.g. start and targets)."""
-    n_curves = len(curves)
+    plot_xy_panels(title, [dict(curves=curves, points=points, x_label=x_label, y_label=y_label)], labels=labels,
+                   colors=colors, linestyles=linestyles, linestyle_legend=linestyle_legend,
+                   equal_aspect=equal_aspect, legend_max_cols=legend_max_cols, save_path=save_path, show=show)
+
+
+def plot_xy_panels(title: str, panels: list, labels: list = None, colors: list = None, linestyles: list = None,
+                   linestyle_legend: list = None, equal_aspect: bool = True, legend_max_cols: int = 4,
+                   save_path: str = None, show: bool = True) -> None:
+    """Planes side by side (e.g. two views of a path), one legend: panels = [dict(curves=[(x, y), ...],
+    points=[(x, y, marker, color), ...], x_label, y_label, title), ...]; curve s of every panel has labels[s],
+    colors[s], linestyles[s]. One panel: as plot_xy, the title on the axes."""
+    n_curves = len(panels[0]["curves"])
     labels = labels if labels is not None else [None] * n_curves
     colors = colors if colors is not None else [None] * n_curves
     linestyles = linestyles if linestyles is not None else ["-"] * n_curves
 
-    fig, ax = plt.subplots(figsize=(7, 7), layout="constrained")
-    for (x, y), label, color, linestyle in zip(curves, labels, colors, linestyles):
-        ax.plot(x, y, label=label, color=color, linestyle=linestyle)
-    for x, y, marker, color in (points or []):
-        ax.plot(x, y, marker=marker, color=color, markersize=10, markerfacecolor="none", linestyle="none")
+    single = len(panels) == 1
+    fig, axes = plt.subplots(1, len(panels), figsize=(7, 7) if single else (6 * len(panels), 6.5),
+                             squeeze=False, layout="constrained")
+    for k, (ax, panel) in enumerate(zip(axes[0], panels)):
+        for (x, y), label, color, linestyle in zip(panel["curves"], labels, colors, linestyles):
+            ax.plot(x, y, label=label if k == 0 else None, color=color, linestyle=linestyle)
+        for x, y, marker, color in (panel.get("points") or []):
+            ax.plot(x, y, marker=marker, color=color, markersize=10, markerfacecolor="none", linestyle="none")
+        ax.set_title(title if single else panel.get("title", ""))
+        ax.set_xlabel(panel.get("x_label", ""))
+        ax.set_ylabel(panel.get("y_label", ""))
+        if equal_aspect:
+            ax.set_aspect("equal")
+        ax.grid(True, alpha=0.3)
+    if not single:
+        fig.suptitle(title, fontsize=14)
 
-    ax.set_title(title)
-    ax.set_xlabel(x_label)
-    ax.set_ylabel(y_label)
-    if equal_aspect:
-        ax.set_aspect("equal")
-    ax.grid(True, alpha=0.3)
-
-    handles, legend_labels = ax.get_legend_handles_labels()
+    handles, legend_labels = axes[0, 0].get_legend_handles_labels()
     for label, linestyle in (linestyle_legend or []):
         handles.append(Line2D([], [], color="k", linestyle=linestyle))
         legend_labels.append(label)

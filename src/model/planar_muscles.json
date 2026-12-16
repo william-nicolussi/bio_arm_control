@@ -1,0 +1,83 @@
+{
+  "model": "myoarm_r",
+  "dofs": {
+    "shoulder_hflex": {
+      "elv_angle_r": 1.0,
+      "shoulder_rot_r": 1.07
+    },
+    "elbow_flex": {
+      "elbow_flexion_r": 1.0
+    }
+  },
+  "fixed_deg": {
+    "shoulder_elv_r": 85.7,
+    "pro_sup_r": 0.0
+  },
+  "controlled": [
+    "DELT1",
+    "DELT2",
+    "DELT3",
+    "SUPSP",
+    "INFSP",
+    "SUBSC",
+    "TMIN",
+    "TMAJ",
+    "PECM1",
+    "PECM2",
+    "PECM3",
+    "LAT2",
+    "LAT3",
+    "CORB",
+    "TRIlong",
+    "TRIlat",
+    "TRImed",
+    "ANC",
+    "BIClong",
+    "BICshort",
+    "BRA",
+    "BRD",
+    "PT"
+  ],
+  "excluded": {
+    "LAT1": "no active force",
+    "SUP": "zero moment arm",
+    "ECRL": "crosses a locked joint: deviation_r 24, flexion_r 12 mm",
+    "ECRB": "crosses a locked joint: flexion_r 15, deviation_r 14 mm",
+    "ECU": "crosses a locked joint: deviation_r 28, flexion_r 8 mm",
+    "FCR": "crosses a locked joint: flexion_r 18, deviation_r 4 mm",
+    "FCU": "crosses a locked joint: flexion_r 18, deviation_r 11 mm",
+    "PL": "crosses a locked joint: flexion_r 25, deviation_r 7 mm",
+    "PQ": "zero moment arm",
+    "FDS5": "crosses a locked joint: flexion_r 15, mcp5_flexion_r 6, mcp5_abduction_r 4, pm5_flexion_r 4 mm",
+    "FDS4": "crosses a locked joint: flexion_r 15, mcp4_flexion_r 7, pm4_flexion 3, deviation_r 1 mm",
+    "FDS3": "zero moment arm",
+    "FDS2": "zero moment arm",
+    "FDP5": "zero moment arm",
+    "FDP4": "zero moment arm",
+    "FDP3": "zero moment arm",
+    "FDP2": "zero moment arm",
+    "EDC5": "crosses a locked joint: flexion_r 11, deviation_r 10, mcp5_flexion_r 6, pm5_flexion_r 5, mcp5_abduction_r 3, md5_flexion_r 3 mm",
+    "EDC4": "crosses a locked joint: flexion_r 17, deviation_r 9, mcp4_flexion_r 8, md4_flexion_r 5, mcp4_abduction_r 4, pm4_flexion 4 mm",
+    "EDC3": "crosses a locked joint: flexion_r 18, mcp3_flexion_r 9, pm3_flexion_r 5, md3_flexion 3, deviation_r 2 mm",
+    "EDC2": "crosses a locked joint: flexion_r 17, mcp2_flexion_r 9, pm2_flexion_r 5, md2_flexion_r 4, deviation_r 2 mm",
+    "EDM": "crosses a locked joint: deviation_r 14, flexion_r 9, mcp5_flexion_r 6, pm5_flexion_r 3, md5_flexion_r 2 mm",
+    "EIP": "zero moment arm",
+    "EPL": "zero moment arm",
+    "EPB": "zero moment arm",
+    "FPL": "zero moment arm",
+    "APL": "zero moment arm",
+    "OP": "zero moment arm",
+    "RI2": "zero moment arm",
+    "LU_RB2": "zero moment arm",
+    "UI_UB2": "zero moment arm",
+    "RI3": "zero moment arm",
+    "LU_RB3": "zero moment arm",
+    "UI_UB3": "zero moment arm",
+    "RI4": "zero moment arm",
+    "LU_RB4": "zero moment arm",
+    "UI_UB4": "zero moment arm",
+    "RI5": "zero moment arm",
+    "LU_RB5": "zero moment arm",
+    "UI_UB5": "zero moment arm"
+  }
+}

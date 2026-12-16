@@ -1,0 +1,611 @@
+{
+  "model": "myoarm.xml",
+  "dofs": {
+    "shoulder": {
+      "elv_angle": 1.0,
+      "shoulder_rot": 1.0
+    },
+    "elbow": {
+      "elbow_flexion": 1.0
+    }
+  },
+  "fixed_deg": {
+    "shoulder_elv": 85.7,
+    "pro_sup": 0.0
+  },
+  "moment_arm_tol": 0.001,
+  "muscles": [
+    "DELT1",
+    "DELT2",
+    "DELT3",
+    "SUPSP",
+    "INFSP",
+    "SUBSC",
+    "TMIN",
+    "TMAJ",
+    "PECM1",
+    "PECM2",
+    "PECM3",
+    "LAT2",
+    "LAT3",
+    "CORB",
+    "TRIlong",
+    "TRIlat",
+    "TRImed",
+    "ANC",
+    "BIClong",
+    "BICshort",
+    "BRA",
+    "BRD",
+    "PT"
+  ],
+  "selection": [
+    {
+      "muscle": "DELT1",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 42.4,
+      "torque_Nm": 43.31,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "DELT2",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 6.0,
+      "torque_Nm": 5.46,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "DELT3",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 45.0,
+      "torque_Nm": 7.14,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "SUPSP",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 8.7,
+      "torque_Nm": 3.54,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "INFSP",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 19.6,
+      "torque_Nm": 39.91,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "SUBSC",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 12.4,
+      "torque_Nm": 13.65,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "TMIN",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 5.2,
+      "torque_Nm": 2.82,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "TMAJ",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 16.0,
+      "torque_Nm": 3.77,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "PECM1",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 21.9,
+      "torque_Nm": 7.13,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "PECM2",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 31.0,
+      "torque_Nm": 15.03,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "PECM3",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 30.3,
+      "torque_Nm": 9.27,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "LAT1",
+      "category": "no active force",
+      "dofs": "shoulder",
+      "r_dofs_mm": 13.6,
+      "torque_Nm": 0.0,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "LAT2",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 20.6,
+      "torque_Nm": 10.99,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "LAT3",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 14.0,
+      "torque_Nm": 1.86,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "CORB",
+      "category": "controlled",
+      "dofs": "shoulder",
+      "r_dofs_mm": 30.2,
+      "torque_Nm": 4.63,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "TRIlong",
+      "category": "controlled",
+      "dofs": "shoulder + elbow",
+      "r_dofs_mm": 29.2,
+      "torque_Nm": 19.51,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "TRIlat",
+      "category": "controlled",
+      "dofs": "elbow",
+      "r_dofs_mm": 24.0,
+      "torque_Nm": 14.25,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "TRImed",
+      "category": "controlled",
+      "dofs": "elbow",
+      "r_dofs_mm": 24.0,
+      "torque_Nm": 13.48,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "ANC",
+      "category": "controlled",
+      "dofs": "elbow",
+      "r_dofs_mm": 13.4,
+      "torque_Nm": 3.39,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "SUP",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "BIClong",
+      "category": "controlled",
+      "dofs": "shoulder + elbow",
+      "r_dofs_mm": 40.2,
+      "torque_Nm": 16.92,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "BICshort",
+      "category": "controlled",
+      "dofs": "shoulder + elbow",
+      "r_dofs_mm": 36.8,
+      "torque_Nm": 9.96,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "BRA",
+      "category": "controlled",
+      "dofs": "elbow",
+      "r_dofs_mm": 23.5,
+      "torque_Nm": 24.23,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "BRD",
+      "category": "controlled",
+      "dofs": "elbow",
+      "r_dofs_mm": 89.5,
+      "torque_Nm": 16.76,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "ECRL",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 31.0,
+      "torque_Nm": 5.34,
+      "other_joints": "deviation, flexion",
+      "r_others_mm": 23.6
+    },
+    {
+      "muscle": "ECRB",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 5.7,
+      "torque_Nm": 1.32,
+      "other_joints": "deviation, flexion",
+      "r_others_mm": 15.3
+    },
+    {
+      "muscle": "ECU",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 6.5,
+      "torque_Nm": 1.19,
+      "other_joints": "deviation, flexion",
+      "r_others_mm": 27.8
+    },
+    {
+      "muscle": "FCR",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 13.0,
+      "torque_Nm": 3.42,
+      "other_joints": "deviation, flexion",
+      "r_others_mm": 18.5
+    },
+    {
+      "muscle": "FCU",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 13.9,
+      "torque_Nm": 4.34,
+      "other_joints": "deviation, flexion",
+      "r_others_mm": 18.4
+    },
+    {
+      "muscle": "PL",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 15.8,
+      "torque_Nm": 1.17,
+      "other_joints": "deviation, flexion",
+      "r_others_mm": 25.1
+    },
+    {
+      "muscle": "PT",
+      "category": "controlled",
+      "dofs": "elbow",
+      "r_dofs_mm": 14.8,
+      "torque_Nm": 3.22,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "PQ",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "",
+      "r_others_mm": 0.0
+    },
+    {
+      "muscle": "FDS5",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 15.0,
+      "torque_Nm": 1.05,
+      "other_joints": "flexion, mcp5_flexion, mcp5_abduction, pm5_flexion",
+      "r_others_mm": 15.3
+    },
+    {
+      "muscle": "FDS4",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 12.1,
+      "torque_Nm": 0.32,
+      "other_joints": "deviation, flexion, mcp4_flexion, pm4_flexion",
+      "r_others_mm": 14.9
+    },
+    {
+      "muscle": "FDS3",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "deviation, flexion, mcp3_flexion, mcp3_abduction, pm3_flexion",
+      "r_others_mm": 14.6
+    },
+    {
+      "muscle": "FDS2",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "deviation, flexion, mcp2_flexion, pm2_flexion",
+      "r_others_mm": 14.1
+    },
+    {
+      "muscle": "FDP5",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "flexion, mcp5_flexion, mcp5_abduction, pm5_flexion, md5_flexion",
+      "r_others_mm": 11.6
+    },
+    {
+      "muscle": "FDP4",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "deviation, flexion, mcp4_flexion, mcp4_abduction, pm4_flexion, md4_flexion",
+      "r_others_mm": 11.8
+    },
+    {
+      "muscle": "FDP3",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "deviation, flexion, mcp3_flexion, pm3_flexion, md3_flexion",
+      "r_others_mm": 11.7
+    },
+    {
+      "muscle": "FDP2",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "deviation, flexion, mcp2_flexion, pm2_flexion, md2_flexion",
+      "r_others_mm": 11.6
+    },
+    {
+      "muscle": "EDC5",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 7.8,
+      "torque_Nm": 0.88,
+      "other_joints": "deviation, flexion, mcp5_flexion, mcp5_abduction, pm5_flexion, md5_flexion",
+      "r_others_mm": 10.9
+    },
+    {
+      "muscle": "EDC4",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 9.0,
+      "torque_Nm": 0.81,
+      "other_joints": "deviation, flexion, mcp4_flexion, mcp4_abduction, pm4_flexion, md4_flexion",
+      "r_others_mm": 17.3
+    },
+    {
+      "muscle": "EDC3",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 7.2,
+      "torque_Nm": 0.55,
+      "other_joints": "deviation, flexion, mcp3_flexion, pm3_flexion, md3_flexion",
+      "r_others_mm": 17.8
+    },
+    {
+      "muscle": "EDC2",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 6.9,
+      "torque_Nm": 0.28,
+      "other_joints": "deviation, flexion, mcp2_flexion, pm2_flexion, md2_flexion",
+      "r_others_mm": 17.3
+    },
+    {
+      "muscle": "EDM",
+      "category": "acts on other joints",
+      "dofs": "elbow",
+      "r_dofs_mm": 6.7,
+      "torque_Nm": 0.4,
+      "other_joints": "deviation, flexion, mcp5_flexion, pm5_flexion, md5_flexion",
+      "r_others_mm": 14.5
+    },
+    {
+      "muscle": "EIP",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "deviation, flexion, mcp2_flexion, mcp2_abduction, pm2_flexion, md2_flexion",
+      "r_others_mm": 12.8
+    },
+    {
+      "muscle": "EPL",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "deviation, flexion, cmc_abduction, cmc_flexion, mp_flexion, ip_flexion",
+      "r_others_mm": 22.7
+    },
+    {
+      "muscle": "EPB",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "deviation, flexion, cmc_abduction, mp_flexion",
+      "r_others_mm": 34.2
+    },
+    {
+      "muscle": "FPL",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "deviation, flexion, cmc_abduction, cmc_flexion, mp_flexion, ip_flexion",
+      "r_others_mm": 20.8
+    },
+    {
+      "muscle": "APL",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "deviation, flexion, cmc_flexion",
+      "r_others_mm": 26.8
+    },
+    {
+      "muscle": "OP",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "cmc_abduction",
+      "r_others_mm": 13.7
+    },
+    {
+      "muscle": "RI2",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp2_flexion, mcp2_abduction",
+      "r_others_mm": 5.9
+    },
+    {
+      "muscle": "LU_RB2",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp2_flexion, mcp2_abduction, pm2_flexion",
+      "r_others_mm": 6.6
+    },
+    {
+      "muscle": "UI_UB2",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp2_flexion, mcp2_abduction, pm2_flexion",
+      "r_others_mm": 6.7
+    },
+    {
+      "muscle": "RI3",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp3_flexion, mcp3_abduction",
+      "r_others_mm": 7.5
+    },
+    {
+      "muscle": "LU_RB3",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp3_flexion, mcp3_abduction, pm3_flexion",
+      "r_others_mm": 8.4
+    },
+    {
+      "muscle": "UI_UB3",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp3_flexion, mcp3_abduction, pm3_flexion",
+      "r_others_mm": 4.6
+    },
+    {
+      "muscle": "RI4",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp4_flexion, mcp4_abduction",
+      "r_others_mm": 6.9
+    },
+    {
+      "muscle": "LU_RB4",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp4_flexion, mcp4_abduction",
+      "r_others_mm": 3.8
+    },
+    {
+      "muscle": "UI_UB4",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp4_flexion, mcp4_abduction, pm4_flexion",
+      "r_others_mm": 4.5
+    },
+    {
+      "muscle": "RI5",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp5_flexion, mcp5_abduction",
+      "r_others_mm": 5.7
+    },
+    {
+      "muscle": "LU_RB5",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp5_flexion, mcp5_abduction, pm5_flexion",
+      "r_others_mm": 6.5
+    },
+    {
+      "muscle": "UI_UB5",
+      "category": "no moment arm on the DoFs",
+      "dofs": "",
+      "r_dofs_mm": 0.0,
+      "torque_Nm": 0.0,
+      "other_joints": "mcp5_flexion, mcp5_abduction, pm5_flexion",
+      "r_others_mm": 6.4
+    }
+  ]
+}

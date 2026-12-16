@@ -1,9 +1,10 @@
 import glob
+import itertools
 import json
 import os
 import warnings
 from dataclasses import dataclass
-from src.utils.plotting import plot_heatmaps
+from src.utils.plotting import plot_heatmaps, plot_xy_panels, values_text
 
 import numpy as np
 import mujoco
@@ -20,19 +21,31 @@ PLANAR_DOFS = {
 # held by the setup: horizontal shoulder (85.7 deg) and forearm rotation
 PLANAR_FIXED_DEG = {"shoulder_elv": 85.7, "pro_sup": 0.0}
 
-# controlled muscles of the planar arm, written by analysis_muscles.ipynb (Arm.save_selection)
-PLANAR_MUSCLES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "muscles", "planar_arm.json")
+# spatial arm: the planar DoFs plus the elevation of the shoulder, which the muscles now hold against gravity
+SPATIAL_DOFS = {
+    "shoulder": {"elv_angle": 1.0, "shoulder_rot": 1.0},
+    "elevation": {"shoulder_elv": 1.0},
+    "elbow": {"elbow_flexion": 1.0},
+}
+SPATIAL_FIXED_DEG = {"pro_sup": 0.0}
 
+# controlled muscles, written by analysis_muscles.ipynb (Arm.save_selection)
+MUSCLES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "muscles")
+PLANAR_MUSCLES_FILE = os.path.join(MUSCLES_DIR, "planar_arm.json")
+SPATIAL_MUSCLES_FILE = os.path.join(MUSCLES_DIR, "spatial_arm.json")
+
+ELBOW_MODEL = "assets/myo_sim/elbow/myoelbow_1dof6muscles.xml"
 ELBOW_DOFS = {"elbow": {"r_elbow_flex": 1.0}}
 
 HAND_BODY = "thirdmc"
-PLANAR_SUBJECT_AXES = ((-1.0, 0.0), (0.0, -1.0))
+SUBJECT_AXES = ((-1.0, 0.0), (0.0, -1.0))     # rows: right, forward of the subject in world (x, y); up = world z
 
 # categories of the selection rule
 CONTROLLED = "controlled"
 NO_MOMENT_ARM = "no moment arm on the DoFs"
 NO_ACTIVE_FORCE = "no active force"
 OTHER_JOINTS = "acts on other joints"
+TOO_WEAK = "too weak"
 FORCE_TOL = 1e-6        # [Nm] smallest active torque that counts
 
 
@@ -87,10 +100,40 @@ def dense_moment(data: mujoco.MjData, moment: np.ndarray) -> np.ndarray:
     return moment
 
 
+def zonotope_shares(K: np.ndarray) -> np.ndarray:
+    """Share (P, M) of each muscle in the measure of the zonotope of the active torques {K u, 0 <= u <= 1}
+    (length with 1 DoF, area with 2, volume with 3), K (P, n, M) [Nm] in P postures: the share lost without it.
+    The measure is the sum of |det K_S| over the sets S of n muscles."""
+    P, n, M = K.shape
+    sets = np.array(list(itertools.combinations(range(M), n)))           # (S, n)
+    volumes = np.abs(np.linalg.det(np.moveaxis(K[:, :, sets], 1, -2)))  # (P, S)
+    shares = np.zeros((P, M))
+    for k in range(n):
+        np.add.at(shares.T, sets[:, k], volumes.T)
+    return shares / np.maximum(volumes.sum(axis=1, keepdims=True), 1e-12)
+
+
+def zonotope_polygon(K: np.ndarray) -> np.ndarray:
+    """Vertices (2M + 1, 2), counterclockwise and closed, of the zonotope {K u, 0 <= u <= 1} of K (2, M) [Nm]."""
+    g = K.T / 2.0
+    down = (g[:, 1] < 0) | ((g[:, 1] == 0) & (g[:, 0] < 0))
+    g[down] *= -1                                            # every edge with angle in [0, 180) deg
+    g = g[np.argsort(np.arctan2(g[:, 1], g[:, 0]))]
+    lowest = K.sum(axis=1) / 2.0 - g.sum(axis=0)
+    return lowest + np.vstack([np.zeros(2), np.cumsum(np.vstack([2 * g, -2 * g]), axis=0)])
+
+
 def load_muscles(path: str) -> list:
     """Names of the controlled muscles saved by Arm.save_selection."""
     with open(path, encoding="utf-8") as f:
         return json.load(f)["muscles"]
+
+
+def _saved_muscles(muscles, path: str):
+    """muscles as given, or the list saved in path if muscles is None (None if the file does not exist)."""
+    if muscles is None and os.path.exists(path):
+        return load_muscles(path)
+    return muscles
 
 
 @dataclass(frozen=True)
@@ -110,7 +153,7 @@ class Muscle:
 class Arm:
     def __init__(self, path_model: str, dofs: dict, fixed_deg: dict = None, muscles=None,
                  moment_arm_tol: float = 1e-3, subject_axes=((1.0, 0.0), (0.0, 1.0)), check_paths: bool = True,
-                 scan_points: int = 5):
+                 scan_points: int = 5, min_zonotope_share: float = 0.0):
         """dofs: {dof name: {MuJoCo joint: coefficient}}, q_joint = fixed + coefficient * c_dof.
         fixed_deg: {MuJoCo joint: value [deg]}: joints held by the setup (e.g. a table); every other joint that
         is not a DoF and not set by the model is held at 0 too, but the muscles that act on it are not controlled.
@@ -119,7 +162,10 @@ class Arm:
         moment_arm_tol [m]: a muscle acts on a joint if its moment arm exceeds it somewhere in the workspace.
         subject_axes: rows = (right, forward) of the subject in world (x, y), for the plots in the plane.
         check_paths: warn if the path of a controlled muscle jumps (see check_muscle_paths).
-        scan_points: points per DoF of the workspace grid of the selection rule."""
+        scan_points: points per DoF of the workspace grid of the selection rule.
+        min_zonotope_share: a muscle is too weak if, without it, the set of active torques of the muscles
+        (zonotope: length with 1 DoF, area with 2, volume with 3) loses less than this share, on average over the
+        workspace grid (see zonotope_shares). 0: no muscle is too weak."""
         self.path_model = model_path(path_model)
         self._model = compile_model(load_spec(self.path_model))
         self._data = mujoco.MjData(self._model)
@@ -151,6 +197,7 @@ class Arm:
 
         # muscles: the selection rule on the workspace, then the controlled ones
         self.moment_arm_tol = moment_arm_tol
+        self.min_zonotope_share = min_zonotope_share
         self.scan = self._scan(scan_points)
         self.selection = self._select()
         category = {row["muscle"]: row["category"] for row in self.selection}
@@ -184,14 +231,20 @@ class Arm:
     def planar(cls, path_model: str = ARM_MODEL, muscles=None, **kwargs):
         """Arm on a table at shoulder height: 2 DoFs (shoulder, elbow). muscles None: the list saved in
         PLANAR_MUSCLES_FILE (the selection rule if the file does not exist)."""
-        if muscles is None and os.path.exists(PLANAR_MUSCLES_FILE):
-            muscles = load_muscles(PLANAR_MUSCLES_FILE)
-        return cls(path_model, PLANAR_DOFS, PLANAR_FIXED_DEG, muscles, subject_axes=PLANAR_SUBJECT_AXES, **kwargs)
+        return cls(path_model, PLANAR_DOFS, PLANAR_FIXED_DEG, _saved_muscles(muscles, PLANAR_MUSCLES_FILE),
+                   subject_axes=SUBJECT_AXES, **kwargs)
 
     @classmethod
-    def elbow(cls, path_model: str, muscles=None, **kwargs):
-        """1 DoF: the elbow model of MyoSim."""
-        return cls(path_model, ELBOW_DOFS, muscles=muscles, **kwargs)
+    def spatial(cls, path_model: str = ARM_MODEL, muscles=None, **kwargs):
+        """Free arm: 3 DoFs (shoulder, elevation, elbow); the muscles also hold the arm against gravity.
+        muscles None: the list saved in SPATIAL_MUSCLES_FILE (the selection rule if the file does not exist)."""
+        return cls(path_model, SPATIAL_DOFS, SPATIAL_FIXED_DEG, _saved_muscles(muscles, SPATIAL_MUSCLES_FILE),
+                   subject_axes=SUBJECT_AXES, **kwargs)
+
+    @classmethod
+    def elbow(cls, path_model: str = ELBOW_MODEL, muscles=None, **kwargs):
+        """1 DoF: the elbow model of MyoSim (same world axes as the arm)."""
+        return cls(path_model, ELBOW_DOFS, muscles=muscles, subject_axes=SUBJECT_AXES, **kwargs)
 
     # ----- sizes and names -----
     @property
@@ -208,7 +261,7 @@ class Arm:
 
     @property
     def has_hand(self) -> bool:
-        """The model has the hand (HAND_BODY): the planar arm yes, the elbow model no."""
+        """The model has the hand (HAND_BODY): the planar and spatial arm yes, the elbow model no."""
         return mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, HAND_BODY) >= 0
 
     # ----- from c to the MuJoCo joints -----
@@ -380,14 +433,21 @@ class Arm:
         return self._data.xpos[self._model.body(body).id].copy()
 
     def shoulder_position(self) -> np.ndarray:
-        """Position [m] (3,) of the shoulder (origin of the humerus) in the planar posture."""
+        """Position [m] (3,) of the shoulder (origin of the humerus) at theta = 0: the origin of the frame of the
+        subject (planar arm: the posture of the table; spatial arm: the arm along the body)."""
         self._data.qpos[:], _ = self.full_qpos(np.zeros(self.n_dofs))
         mujoco.mj_kinematics(self._model, self._data)
         return self._data.xpos[self._model.body("humerus").id].copy()
 
-    def to_subject(self, xy) -> np.ndarray:
-        """World x, y [m] (..., 2) -> (right, forward) [m] from the shoulder, in the frame of the subject."""
-        return (np.asarray(xy, dtype=float) - self.shoulder_position()[:2]) @ self.subject_axes.T
+    def to_subject(self, position) -> np.ndarray:
+        """World x, y [, z] [m] (..., 2 or 3) -> (right, forward [, up]) [m] from the shoulder, in the frame of the
+        subject."""
+        position = np.asarray(position, dtype=float)
+        shoulder = self.shoulder_position()
+        plane = (position[..., :2] - shoulder[:2]) @ self.subject_axes.T
+        if position.shape[-1] == 2:
+            return plane
+        return np.concatenate([plane, position[..., 2:] - shoulder[2]], axis=-1)
 
     # ----- muscles -----
     def check_muscle_paths(self, step_deg: float = 5.0, tol_m: float = 0.005) -> list:
@@ -437,29 +497,37 @@ class Arm:
                                       else "fixed" if j in fixed else "other")
         return roles
 
+    def _active_all(self, theta) -> tuple:
+        """B, MuJoCo moment dL/dq (nu, nv) and active torque (n, nu) [Nm] at u = 1 of every actuator, velocity 0."""
+        d, every = self._data, np.arange(self._model.nu)
+        B = self._forward(theta, np.zeros(self.n_dofs), 0.0, idx=every)
+        force_0 = d.actuator_force.copy()
+        moment = dense_moment(d, self._moment).copy()
+        self._forward(theta, np.zeros(self.n_dofs), 1.0, idx=every)
+        return B, moment, ((moment @ B) * (d.actuator_force - force_0)[:, None]).T
+
     def _scan(self, points: int) -> dict:
         """Largest values of every actuator on a grid of the workspace (theta_dot = 0):
         r (nu, n) [m] |moment arm| on the DoFs, K (nu, n) [Nm] |active torque| on the DoFs,
-        r_joints (nu, njnt) [m] |moment arm| on every joint not set by an equality (followers included)."""
+        r_joints (nu, njnt) [m] |moment arm| on every joint not set by an equality (followers included),
+        K_postures (P, n, nu) [Nm] active torque on the DoFs in every posture of the grid."""
         m, d = self._model, self._data
-        every = np.arange(m.nu)
         r, K, r_joints = np.zeros((m.nu, self.n_dofs)), np.zeros((m.nu, self.n_dofs)), np.zeros((m.nu, m.njnt))
+        K_postures = []
         for theta in self.workspace_grid(points):
-            B = self._forward(theta, np.zeros(self.n_dofs), 0.0, idx=every)
-            force_0 = d.actuator_force.copy()
-            moment = dense_moment(d, self._moment).copy()
-            self._forward(theta, np.zeros(self.n_dofs), 1.0, idx=every)
-            dL_dc = moment @ B
-            r = np.maximum(r, np.abs(dL_dc))
-            K = np.maximum(K, np.abs(dL_dc * (d.actuator_force - force_0)[:, None]))
+            B, moment, K_all = self._active_all(theta)
+            r = np.maximum(r, np.abs(moment @ B))
+            K_postures.append(K_all)
+            K = np.maximum(K, np.abs(K_all.T))
             B_joints = np.eye(m.nv)                   # a joint moved, its followers with it
             apply_equalities(m, self._equalities, d.qpos.copy(), B_joints)
             r_joints = np.maximum(r_joints, np.abs(moment @ B_joints)[:, m.jnt_dofadr])
-        return dict(r=r, K=K, r_joints=r_joints, points=points)
+        return dict(r=r, K=K, r_joints=r_joints, K_postures=np.array(K_postures), points=points)
 
     def _select(self) -> list:
-        """The selection rule, one row per actuator. Controlled: a moment arm on a DoF, an active torque, and no
-        action on an "other" joint (its torque there would only be absorbed by the simulation, e.g. the wrist).
+        """The selection rule, one row per actuator. Controlled: a moment arm on a DoF, an active torque, no
+        action on an "other" joint (its torque there would only be absorbed by the simulation, e.g. the wrist) and,
+        among these, a share of the zonotope of at least min_zonotope_share.
         Joints fixed by the setup do not count: the setup holds them (the shoulder elevation on a table)."""
         m, tol = self._model, self.moment_arm_tol
         roles = list(self.joint_roles().values())
@@ -473,9 +541,15 @@ class Arm:
                         else OTHER_JOINTS if on_others else CONTROLLED)
             rows.append(dict(muscle=m.actuator(i).name, category=category, dofs=" + ".join(on_dofs),
                              r_dofs_mm=round(1000 * float(self.scan["r"][i].max()), 1), torque_Nm=round(torque, 2),
-                             other_joints=", ".join(on_others),
+                             zonotope_share_pct=None, other_joints=", ".join(on_others),
                              r_others_mm=round(1000 * float(max((self.scan["r_joints"][i, j] for j in others),
                                                                 default=0.0)), 1)))
+        candidates = [i for i, row in enumerate(rows) if row["category"] == CONTROLLED]
+        shares = zonotope_shares(self.scan["K_postures"][:, :, candidates]).mean(axis=0)
+        for i, share in zip(candidates, shares):
+            rows[i]["zonotope_share_pct"] = round(100 * float(share), 2)
+            if share < self.min_zonotope_share:
+                rows[i]["category"] = TOO_WEAK
         return rows
 
     def plot_K(self, muscles: list, dof: str, points: int = 41, save_path: str = None, show: bool = True) -> None:
@@ -495,11 +569,34 @@ class Arm:
                       colorbar_label=f"K on {dof} [Nm]", cmap="bwr", centered=True, ncols=len(columns),
                       save_path=save_path, show=show)
 
+    def plot_zonotope(self, postures, min_share: float, save_path: str = None, show: bool = True) -> None:
+        """Polygon of the active torques {K u, 0 <= u <= 1} [Nm] (2 DoFs, velocity 0) in some postures [deg]:
+        with the muscles of the qualitative rule, and with those of them whose share is at least min_share."""
+        if self.n_dofs != 2:
+            raise ValueError("the polygon is in the plane of exactly 2 DoFs")
+        names = [row["muscle"] for row in self.selection if row["zonotope_share_pct"] is not None]
+        strong = [row["muscle"] for row in self.selection if row["zonotope_share_pct"] is not None
+                  and row["zonotope_share_pct"] >= 100 * min_share]
+        panels = []
+        for theta in np.atleast_2d(postures):
+            K = self._active_all(theta)[2]
+            polygons = [zonotope_polygon(K[:, [self._model.actuator(n).id for n in muscles]])
+                        for muscles in (names, strong)]
+            area = [0.5 * abs(np.sum(p[:-1, 0] * p[1:, 1] - p[1:, 0] * p[:-1, 1])) for p in polygons]
+            panels.append(dict(curves=[(p[:, 0], p[:, 1]) for p in polygons],
+                               x_label=f"{self.dof_names[0]} torque [Nm]", y_label=f"{self.dof_names[1]} torque [Nm]",
+                               title=f"theta = {values_text(theta)} deg: area -{100 * (1 - area[1] / area[0]):.1f}%"))
+        plot_xy_panels(title="Active torques of the muscles (zonotope)", panels=panels,
+                       labels=[f"{len(names)} muscles", f"{len(strong)} muscles (share >= {100 * min_share:g}%)"],
+                       colors=["0.6", "C3"], linestyles=["-", "--"], equal_aspect=False,
+                       save_path=save_path, show=show)
+
     def save_selection(self, path: str) -> None:
         """The controlled muscles (read by load_muscles) and the table of the rule, as JSON."""
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         content = dict(model=os.path.basename(self.path_model), dofs=self._dofs, fixed_deg=self._fixed_deg,
-                       moment_arm_tol=self.moment_arm_tol, muscles=self.muscle_names, selection=self.selection)
+                       moment_arm_tol=self.moment_arm_tol, min_zonotope_share=self.min_zonotope_share,
+                       muscles=self.muscle_names, selection=self.selection)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(content, f, indent=2)
         print(f"{self.n_muscles} muscles saved in: {path}")

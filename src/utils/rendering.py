@@ -30,21 +30,39 @@ def free_camera(lookat, distance: float, azimuth: float, elevation: float) -> mu
 
 
 VIEWS = ("top", "front", "side")
+VIEW_DISTANCE = {"top": 1.4, "front": 1.6, "side": 1.6}      # [m] smallest distance of each view
+FOVY_DEG = 45.0     # vertical field of view of the free camera: the MuJoCo default, the scene does not change it
 
 
-def view_camera(view: str, lookat, forward_xy) -> mujoco.MjvCamera:
+def view_camera(view: str, lookat, forward_xy, radius: float = 0.0) -> mujoco.MjvCamera:
     """The views of a subject whose forward direction is forward_xy (world x, y), looking at lookat [m]:
     "top" from above, with the forward direction up in the image; "front" in front of the subject, a bit from
     above, looking back at it; "side" from the right of the subject, at the height of lookat (heights and
-    inclinations, e.g. of the humerus, are seen without foreshortening)."""
+    inclinations, e.g. of the humerus, are seen without foreshortening).
+    radius [m]: a sphere around lookat that must stay in the image; the camera moves back if needed."""
+    if view not in VIEWS:
+        raise ValueError(f"view must be one of {VIEWS}, got '{view}'")
     azimuth = float(np.rad2deg(np.arctan2(forward_xy[1], forward_xy[0])))
+    distance = max(VIEW_DISTANCE[view], radius / np.sin(np.deg2rad(FOVY_DEG) / 2))
     if view == "top":
-        return free_camera(lookat, distance=1.4, azimuth=azimuth, elevation=-89.0)
+        return free_camera(lookat, distance=distance, azimuth=azimuth, elevation=-89.0)
     if view == "front":
-        return free_camera(lookat, distance=1.6, azimuth=azimuth + 180.0, elevation=-20.0)
-    if view == "side":
-        return free_camera(lookat, distance=1.6, azimuth=azimuth + 90.0, elevation=-3.0)
-    raise ValueError(f"view must be one of {VIEWS}, got '{view}'")
+        return free_camera(lookat, distance=distance, azimuth=azimuth + 180.0, elevation=-20.0)
+    return free_camera(lookat, distance=distance, azimuth=azimuth + 90.0, elevation=-3.0)
+
+
+def sites_camera(model: mujoco.MjModel, qpos, view: str, forward_xy) -> mujoco.MjvCamera:
+    """view_camera on every site of the model in the postures qpos (N, nq): the moving part stays in the image
+    (e.g. the elbow model, from the shoulder to the wrist)."""
+    data = mujoco.MjData(model)
+    points = []
+    for q in np.atleast_2d(qpos):
+        data.qpos[:] = q
+        mujoco.mj_kinematics(model, data)
+        points.append(data.site_xpos.copy())
+    points = np.vstack(points)
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    return view_camera(view, (lo + hi) / 2, forward_xy=forward_xy, radius=np.linalg.norm(hi - lo) / 2)
 
 
 # ----- MuJoCo images -----

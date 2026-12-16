@@ -95,7 +95,8 @@ def _solve(tau_0, K, tau_ref, W, p, tol, max_iter):
 
 @njit
 def _boundary_distance(tau_0, K, tau_ref):
-    """rho of tau_ref in the zonotope (n = 1 or 2). Facet normals: 1 in 1D, the K_i rotated by 90 deg in 2D."""
+    """rho of tau_ref in the zonotope (n = 1, 2 or 3). Facet normals: 1 in 1D, the K_i rotated by 90 deg in 2D,
+    the cross products K_i x K_j in 3D."""
     n, M = K.shape
     c = tau_0 + 0.5 * K.sum(axis=1)
     d = tau_ref - c
@@ -103,6 +104,23 @@ def _boundary_distance(tau_0, K, tau_ref):
     if n == 1:
         half = 0.5 * np.sum(np.abs(K[0]))
         return abs(d[0]) / max(half, 1e-12)
+    if n == 3:
+        for i in range(M):
+            for j in range(i + 1, M):
+                nx = K[1, i] * K[2, j] - K[2, i] * K[1, j]     # normal of the facets parallel to K_i and K_j
+                ny = K[2, i] * K[0, j] - K[0, i] * K[2, j]
+                nz = K[0, i] * K[1, j] - K[1, i] * K[0, j]
+                size_i = K[0, i] ** 2 + K[1, i] ** 2 + K[2, i] ** 2
+                size_j = K[0, j] ** 2 + K[1, j] ** 2 + K[2, j] ** 2
+                if nx * nx + ny * ny + nz * nz <= 1e-24 * size_i * size_j:   # K_i parallel to K_j
+                    continue
+                half = 0.0
+                for k in range(M):
+                    half += abs(nx * K[0, k] + ny * K[1, k] + nz * K[2, k])
+                half *= 0.5
+                if half > 0.0:
+                    rho = max(rho, abs(nx * d[0] + ny * d[1] + nz * d[2]) / half)
+        return rho
     for i in range(M):
         nx, ny = -K[1, i], K[0, i]                  # normal of the facets parallel to K_i
         if nx == 0.0 and ny == 0.0:
@@ -120,6 +138,8 @@ def _boundary_distance(tau_0, K, tau_ref):
 def _boundary_activations(tau_0, K, point, W, p, tol, max_iter) -> np.ndarray:
     """u (M,) that gives the torque point, on the boundary of the zonotope (rho = 1), for n = 1 or 2."""
     n, M = K.shape
+    if n > 2:
+        raise ValueError("activations on the boundary: 1 or 2 DoFs only (use rho_max < 1)")
     d = point - (tau_0 + 0.5 * K.sum(axis=1))
     if n == 1:
         normal = np.sign(d)
@@ -201,12 +221,12 @@ def saturate_torque(tau_0, K, tau_ref, rho_max: float) -> tuple:
 
 
 class OnlineSolver:
-    """Activations from (state, tau_ref) at run time: arm gives tau_0 and K, the dual Newton gives u.
-    arm: anything with n_dofs and get_tau0_K(theta, theta_dot), e.g. Arm (MuJoCo) or MuscleMap (tables)."""
-
+    
     def __init__(self, arm, p_value: float, rho_max: float = 1.0, tol: float = 1e-9, max_iter: int = 100):
-        if arm.n_dofs not in (1, 2):
-            raise ValueError("the feasibility check is written for 1 or 2 DoFs")
+        if arm.n_dofs not in (1, 2, 3):
+            raise ValueError("the feasibility check is written for 1, 2 or 3 DoFs")
+        if arm.n_dofs == 3 and rho_max >= 1.0:
+            raise ValueError("3 DoFs: rho_max must be < 1 (the activations on the boundary are written for 1 or 2)")
         if p_value <= 1:
             raise ValueError("p must be > 1: the cost must be strictly convex")
         self.arm = arm

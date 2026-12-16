@@ -1,17 +1,35 @@
+"""Closed loop of the arm in MuJoCo, one step every millisecond:
+
+    trajectory theta_d -> feedforward (inverse dynamics) + PID -> tau_req -> allocator -> u -> MuJoCo
+
+1. Feedforward: the torque that follows theta_d (inverse dynamics).
+2. Simulation: the run, its log and its analysis (metrics, replay, titles, video).
+3. PID tuning: grid search of the gains (the PID itself and the poles of its loop: pid.py).
+
+The allocator (OnlineSolver, NeuralNetwork, ...) is the only link with the muscles: a callable
+get_activations(W, theta, theta_dot, tau_req) -> u, with u the activations of the controlled muscles.
+"""
 import itertools
 import time
-from collections import deque
 
 import mujoco
 import numpy as np
 import pandas as pd
 
+from src.model.arm import HAND_BODY
+from src.sim.pid import PID
 from src.utils.html_generator import save_player_html
 from src.utils.plotting import panel_frames, values_text
-from src.utils.rendering import VIEWS, render_frames, side_by_side
+from src.utils.rendering import VIEWS, render_frames, side_by_side, sites_camera
 from src.utils.video import frames_player, save_video
 
+PER_DOF_COLUMNS = ["theta", "theta_meas", "theta_dot", "theta_d", "tau_req", "tau_ff", "tau_fb", "tau_I",
+                   "tau_muscle", "tau_passive"]
 
+
+# ======================================================================================================
+# 1. Feedforward
+# ======================================================================================================
 def full_inertia(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
     """Dense inertia matrix (nv, nv); the signature of mj_fullM changed in MuJoCo 4."""
     M = np.zeros((model.nv, model.nv))
@@ -40,8 +58,13 @@ def feedforward_torque(model: mujoco.MjModel, arm, traj) -> np.ndarray:
     return tau
 
 
+# ======================================================================================================
+# 2. Simulation
+# ======================================================================================================
 class Simulation:
-   
+    """One closed-loop run: the arm, the trajectory, the log (one row per step) and the parameters. Built by
+    Simulation.run, or by simulation_io.load_simulations from a saved run."""
+
     def __init__(self, arm, traj, data: pd.DataFrame, params: dict, label: str = "solver"):
         self.arm = arm
         self.traj = traj
@@ -49,7 +72,7 @@ class Simulation:
         self.params = params        # W, p, K_P, K_I, K_D, delay_ms, feedforward, settled_start
         self.label = label
 
-    # ----- simulation -----
+    # ----- run -----
     @classmethod
     def run(cls, model: mujoco.MjModel, arm, allocator, W: float, traj, K_P, K_I, K_D, delay_ms: float = 0.0,
             feedforward: bool = True, settled_start: bool = True, label: str = "solver",
@@ -58,53 +81,30 @@ class Simulation:
         feedforward: not for a step (infinite acceleration). settled_start: the activation states start at the
         solution of the first step (the arm already holds the start posture); otherwise at 0, and the arm moves
         until they rise. Controlled muscles: ctrl = u, the other muscles of the model: 0."""
-        dt = model.opt.timestep
-        if not np.isclose(traj.dt_s, dt):
-            raise ValueError(f"trajectory resolution = {traj.resolution_ms:g} ms, MuJoCo timestep = {dt * 1000:g} ms")
-        if traj.n_dofs != arm.n_dofs:
-            raise ValueError(f"the trajectory has {traj.n_dofs} DoFs, the arm {arm.n_dofs}")
-        if feedforward and traj.kind == "step":
-            raise ValueError("no feedforward for a step: its acceleration is infinite")
-        get_activations = allocator.get_activations if hasattr(allocator, "get_activations") else allocator
-        n = arm.n_dofs
-        K_P, K_I, K_D = (np.broadcast_to(np.asarray(g, dtype=float), (n,)).copy() for g in (K_P, K_I, K_D))
-        n_steps = len(traj.t)
+        _check_run(model, arm, traj, feedforward)
+        get_activations = _activation_function(allocator)
+        n, idx, n_steps = arm.n_dofs, arm.muscle_indices, len(traj.t)
         tau_ff = feedforward_torque(model, arm, traj) if feedforward else np.zeros((n_steps, n))
+        pid = PID(K_P, K_I, K_D, n, model.opt.timestep, traj.theta_d[0],
+                  delay_steps=int(round(delay_ms / traj.resolution_ms)))
 
+        # initial state: the start posture, the activations at rest or already holding it
         data = mujoco.MjData(model)
         data.qpos[:], _ = arm.full_qpos(traj.theta_d[0])
-        idx = arm.muscle_indices
         if settled_start:
             data.act[idx] = get_activations(W, traj.theta_d[0], np.zeros(n), tau_ff[0])
         mujoco.mj_forward(model, data)
+
         has_hand = traj.hand_d is not None
-        hand_id = model.body("thirdmc").id if has_hand else None
-
-        n_delay = int(round(delay_ms / traj.resolution_ms))
-        angle_buf = deque([traj.theta_d[0]] * (n_delay + 1), maxlen=n_delay + 1)   # [0]: n_delay steps ago
-        ref_buf = deque([traj.theta_d[0]] * (n_delay + 1), maxlen=n_delay + 1)
-
-        dofs, muscles = arm.dof_names, arm.muscle_names
-        per_dof = ["theta", "theta_meas", "theta_dot", "theta_d", "tau_req", "tau_ff", "tau_fb", "tau_I",
-                   "tau_muscle", "tau_passive"]
-        columns = ([f"{name}_{d}" for name in per_dof for d in dofs] + ["rho", "saturated", "iterations"]
-                   + (["hand_x", "hand_y", "hand_z", "hand_d_x", "hand_d_y"] if has_hand else [])
-                   + [f"u_{m}" for m in muscles] + [f"act_{m}" for m in muscles])
+        hand_id = model.body(HAND_BODY).id if has_hand else None
+        columns = _log_columns(arm, has_hand)
         log = np.full((n_steps, len(columns)), np.nan)
 
-        e_int, e_prev = np.zeros(n), None
         for k in range(n_steps):
+            # 1. measure  2. torque: feedforward + PID  3. allocation: activations
             theta, theta_dot = arm.controlled_state(data.qpos, data.qvel)
-            angle_buf.append(theta)
-            ref_buf.append(traj.theta_d[k])
-
-            e = ref_buf[0] - angle_buf[0]
-            e_int += e * dt
-            e_dot = np.zeros(n) if e_prev is None else (e - e_prev) / dt
-            e_prev = e
-            tau_fb = K_P * e + K_I * e_int + K_D * e_dot
+            tau_fb = pid.step(theta, traj.theta_d[k])
             tau_req = tau_ff[k] + tau_fb
-
             u = np.asarray(get_activations(W, theta, theta_dot, tau_req), dtype=float).reshape(-1)
             if not np.all(np.isfinite(u)):
                 if verbose:
@@ -113,21 +113,24 @@ class Simulation:
             data.ctrl[:] = 0.0
             data.ctrl[idx] = u
 
+            # 4. log (torques of the muscles and passive torques projected on the DoFs)
             _, B = arm.full_qpos(theta)
             info = getattr(allocator, "last", None) or {}
             hand = [*data.xpos[hand_id], *traj.hand_d[k]] if has_hand else []
-            log[k] = [*theta, *angle_buf[0], *theta_dot, *traj.theta_d[k], *tau_req, *tau_ff[k], *tau_fb,
-                      *(K_I * e_int), *(B.T @ data.qfrc_actuator), *(B.T @ data.qfrc_passive),
+            log[k] = [*theta, *pid.theta_meas, *theta_dot, *traj.theta_d[k], *tau_req, *tau_ff[k], *tau_fb,
+                      *pid.tau_I, *(B.T @ data.qfrc_actuator), *(B.T @ data.qfrc_passive),
                       info.get("rho", np.nan), info.get("saturated", np.nan), info.get("iterations", np.nan),
                       *hand, *u, *data.act[idx]]
+
+            # 5. MuJoCo: one step with these activations
             mujoco.mj_step(model, data)
 
         df = pd.DataFrame(log, columns=columns)
         df.insert(0, "t", traj.t)
         df.insert(1, "phase", traj.phase)
-        params = dict(W=float(W), p=getattr(allocator, "p_value", None), K_P=K_P.tolist(), K_I=K_I.tolist(),
-                      K_D=K_D.tolist(), delay_ms=float(delay_ms), feedforward=bool(feedforward),
-                      settled_start=bool(settled_start))
+        params = dict(W=float(W), p=getattr(allocator, "p_value", None), K_P=pid.K_P.tolist(),
+                      K_I=pid.K_I.tolist(), K_D=pid.K_D.tolist(), delay_ms=float(delay_ms),
+                      feedforward=bool(feedforward), settled_start=bool(settled_start))
         return cls(arm, traj, df, params, label)
 
     # ----- data -----
@@ -149,16 +152,18 @@ class Simulation:
 
     @property
     def hand(self) -> np.ndarray:
-        """Hand (N, 2): (right, forward) [m] from the shoulder."""
-        return self.arm.to_subject(self.data[["hand_x", "hand_y"]].to_numpy())
+        """Hand (N, n): its controlled coordinates (trajectory.HAND_AXES) [m] from the shoulder."""
+        return self.arm.to_subject(self.data[["hand_x", "hand_y", "hand_z"]].to_numpy())[:, :self.traj.n_dofs]
 
     @property
     def hand_d(self) -> np.ndarray:
-        """Reference of the hand (N, 2): (right, forward) [m] from the shoulder."""
-        return self.arm.to_subject(self.data[["hand_d_x", "hand_d_y"]].to_numpy())
+        """Reference of the hand (N, n), as hand. From the trajectory: also for simulations saved before the
+        column hand_d_z."""
+        return self.traj.hand_d_subject
 
+    # ----- metrics -----
     def hand_error_mm(self) -> np.ndarray:
-        """Distance [mm] between hand and reference, in the plane."""
+        """Distance [mm] between hand and reference: in the plane (planar arm), in space (spatial arm)."""
         return 1000 * np.linalg.norm(self.hand - self.hand_d, axis=1)
 
     def vertical_drift_mm(self) -> np.ndarray:
@@ -168,13 +173,12 @@ class Simulation:
 
     def vertical_error_mm(self) -> np.ndarray:
         """Height of the hand [mm] from the height of the reference (the hand at theta_d)."""
-        return 1000 * (self.data["hand_z"].to_numpy() - self.traj.hand_z)
+        return 1000 * (self.data["hand_z"].to_numpy() - self.traj.hand_d[:, 2])
 
     def hand_speed_cm_s(self, reference: bool = False) -> np.ndarray:
         position = self.hand_d if reference else self.hand
         return 100 * np.linalg.norm(np.gradient(position, self.t / 1000.0, axis=0), axis=1)
 
-    # ----- analysis -----
     def summary(self) -> dict:
         """Errors on the angles (what the PIDs control) and, with a hand, on the hand."""
         valid = self.data.dropna(subset=[f"theta_{d}" for d in self.arm.dof_names])
@@ -197,6 +201,7 @@ class Simulation:
             error = self.hand_error_mm()
             row["max hand error [mm]"] = np.nanmax(error)
             row["final hand error [mm]"] = error[np.isfinite(error)][-1]
+        if self.has_hand and self.traj.n_dofs == 2:       # out of the plane: only the planar arm has a plane
             row["max vertical error [mm]"] = np.nanmax(np.abs(self.vertical_error_mm()))
             row["z excursion [mm]"] = np.nanmax(self.vertical_drift_mm()) - np.nanmin(self.vertical_drift_mm())
         row["rho max"] = self.data["rho"].max()
@@ -204,12 +209,13 @@ class Simulation:
         row["stopped at [ms]"] = valid["t"].iloc[-1] if len(valid) < len(self.data) else np.nan
         return row
 
+    # ----- replay: allocators compared on the same inputs -----
     def replay(self, allocator) -> pd.DataFrame:
         """allocator fed open loop with the inputs logged in this run (W, angles, velocities, tau_req): the same
         inputs for every allocator, so only the allocation differs. Per step: u, the torque error
         |tau_0 + K·u - tau_req| [Nm] with tau_0, K of the arm (MuJoCo), rho and the time of the call [us].
         On saturated steps the error is the part of tau_req out of reach, for every allocator."""
-        get_activations = allocator.get_activations if hasattr(allocator, "get_activations") else allocator
+        get_activations = _activation_function(allocator)
         valid = self.data.dropna(subset=[f"theta_{d}" for d in self.arm.dof_names])
         theta, theta_dot, tau_req = (valid[[f"{name}_{d}" for d in self.arm.dof_names]].to_numpy()
                                      for name in ("theta", "theta_dot", "tau_req"))
@@ -232,6 +238,7 @@ class Simulation:
         df.insert(4, "time_us", time_us)
         return df
 
+    # ----- titles -----
     @property
     def params_title(self) -> str:
         p = self.params
@@ -249,19 +256,20 @@ class Simulation:
     def title(self) -> str:
         return f"{self.traj.name} {self.traj.angles_text()}, {self.params_title}"
 
-    # ----- video (planar arm: needs the hand) -----
+    def __repr__(self) -> str:
+        return f"Simulation({self.label}: {self.title}, {len(self.data)} steps)"
+
+    # ----- video and player -----
     def view_frames(self, model: mujoco.MjModel, step_ms: float = 1000.0 / 120.0, view="top",
                     height: int = 480, width: int = 480, panels: bool = True, show_phases: bool = True,
                     quality: str = "fast") -> tuple:
         """Frames of every view and of the plots, separately: ({name: frames}, t [ms]), one frame every step_ms
         of simulation. Views: the arm with the controlled muscles from light blue (activation 0) to red
-        (activation 1), the reference of the hand (black) and the target (green). "plots" (panels=True): the
-        joint angles and the hand speed, drawn up to the time of the frame.
+        (activation 1) and, with a hand, its reference (black) and the target (green). "plots" (panels=True): the
+        joint angles and the hand speed (with a hand), drawn up to the time of the frame.
         view: "top", "front", "side" (rendering.view_camera), the name of a camera of the model, or an MjvCamera,
         or a list of them. quality: "fast", "normal", "full" (rendering.QUALITY).
         The posture is rebuilt from the logged angles with Arm.full_qpos."""
-        if not self.has_hand:
-            raise ValueError("video and player need the hand: planar arm (trajectory built with arm=arm)")
         df = self.data.dropna(subset=[f"theta_{d}" for d in self.arm.dof_names])   # the run may stop early
         t = df["t"].to_numpy()
         t_frames = np.arange(t[0], t[-1] + 1e-9, step_ms)
@@ -276,16 +284,16 @@ class Simulation:
         else:
             tendons = model.actuator_trnid[idx, 0]
 
-        steps = df.index.to_numpy()[rows]          # rows of the trajectory: the height of the reference is there
-        hand_d = np.column_stack([df[["hand_d_x", "hand_d_y"]].to_numpy()[rows], self.traj.hand_z[steps]])
-        markers = [(hand_d, 0.010, (0.05, 0.05, 0.05, 1.0)),
-                   ((*self.traj.hand_end, self.traj.hand_end_z), 0.014, (0.1, 0.75, 0.2, 0.8))]
+        steps = df.index.to_numpy()[rows]          # rows of the trajectory
+        markers = [(self.traj.hand_d[steps], 0.010, (0.05, 0.05, 0.05, 1.0)),
+                   (self.traj.hand_end, 0.014, (0.1, 0.75, 0.2, 0.8))] if self.has_hand else []
 
         views = list(view) if isinstance(view, (list, tuple)) else [view]
         layers = {}
         for i, v in enumerate(views):
             name = v if isinstance(v, str) else f"camera_{i}"
-            layers[name] = render_frames(model, qpos, self._camera(v), height, width, act, tendons, markers, quality)
+            layers[name] = render_frames(model, qpos, self._camera(v, model, qpos), height, width, act, tendons,
+                                         markers, quality)
         if panels:
             layers["plots"] = panel_frames(t_frames, self._video_panels(df), title=self.title,
                                            spans=self.traj.spans if show_phases else None, height_px=height)
@@ -315,9 +323,12 @@ class Simulation:
         layers, t = self.view_frames(model, step_ms=step_ms, **kwargs)
         save_player_html(layers, path, t, fps=fps, title=f"{self.traj.name} {self.traj.angles_text()}")
 
-    def _camera(self, view):
-        """"top", "front", "side" (Trajectory.camera), the name of a camera of the model, or an MjvCamera."""
-        return self.traj.camera(view) if isinstance(view, str) and view in VIEWS else view
+    def _camera(self, view, model: mujoco.MjModel, qpos):
+        """"top", "front", "side" (Trajectory.camera; without a hand: on the sites of the model in the postures
+        qpos), the name of a camera of the model, or an MjvCamera."""
+        if not (isinstance(view, str) and view in VIEWS):
+            return view
+        return self.traj.camera(view) if self.has_hand else sites_camera(model, qpos, view, self.arm.subject_axes[1])
 
     def _video_panels(self, df) -> list:
         t = df["t"].to_numpy()
@@ -325,18 +336,44 @@ class Simulation:
                        curves=[(df[f"theta_d_{d}"].to_numpy(), r"$\theta_d$", "k", "--"),
                                (df[f"theta_{d}"].to_numpy(), "simulation", "C0", "-")])
                   for d in self.arm.dof_names]
-        hand = self.arm.to_subject(df[["hand_x", "hand_y"]].to_numpy())
-        hand_d = self.arm.to_subject(df[["hand_d_x", "hand_d_y"]].to_numpy())
+        if not self.has_hand:
+            return panels
+        steps = df.index.to_numpy()
+        hand, hand_d = self.hand[steps], self.hand_d[steps]
         speed = [100 * np.linalg.norm(np.gradient(p, t / 1000.0, axis=0), axis=1) for p in (hand_d, hand)]
         panels.append(dict(title="hand speed", ylabel="[cm/s]", x=t,
                            curves=[(speed[0], "reference", "k", "--"), (speed[1], "simulation", "C0", "-")]))
         return panels
 
-    def __repr__(self) -> str:
-        return f"Simulation({self.label}: {self.title}, {len(self.data)} steps)"
+
+def _check_run(model: mujoco.MjModel, arm, traj, feedforward: bool) -> None:
+    """The trajectory fits the model (timestep) and the arm (DoFs); no feedforward for a step."""
+    dt = model.opt.timestep
+    if not np.isclose(traj.dt_s, dt):
+        raise ValueError(f"trajectory resolution = {traj.resolution_ms:g} ms, MuJoCo timestep = {dt * 1000:g} ms")
+    if traj.n_dofs != arm.n_dofs:
+        raise ValueError(f"the trajectory has {traj.n_dofs} DoFs, the arm {arm.n_dofs}")
+    if feedforward and traj.kind == "step":
+        raise ValueError("no feedforward for a step: its acceleration is infinite")
 
 
-# ----- PID tuning -----
+def _activation_function(allocator):
+    """get_activations(W, theta, theta_dot, tau_req) -> u: the method of an allocator object, or the allocator
+    itself if it is a function."""
+    return allocator.get_activations if hasattr(allocator, "get_activations") else allocator
+
+
+def _log_columns(arm, has_hand: bool) -> list:
+    """Columns of the log of Simulation.run, in the order of its rows (t and phase are added at the end)."""
+    dofs, muscles = arm.dof_names, arm.muscle_names
+    return ([f"{name}_{d}" for name in PER_DOF_COLUMNS for d in dofs] + ["rho", "saturated", "iterations"]
+            + (["hand_x", "hand_y", "hand_z", "hand_d_x", "hand_d_y", "hand_d_z"] if has_hand else [])
+            + [f"u_{m}" for m in muscles] + [f"act_{m}" for m in muscles])
+
+
+# ======================================================================================================
+# 3. PID tuning
+# ======================================================================================================
 def pid_grid_search(model: mujoco.MjModel, arm, allocator, W: float, traj, K_P_values, K_I_values, K_D_values,
                     delay_ms: float = 0.0, feedforward: bool = True, settled_start: bool = True,
                     last_ms: float = 200.0) -> pd.DataFrame:
@@ -361,10 +398,3 @@ def pid_grid_search(model: mujoco.MjModel, arm, allocator, W: float, traj, K_P_v
         print(f"\r{i}/{len(combos)}", end="")
     print()
     return pd.DataFrame(rows).sort_values("rms", na_position="last").reset_index(drop=True)
-
-
-def closed_loop_poles(I: float, b: float, K_P: float, K_I: float, K_D: float, T_a: float) -> np.ndarray:
-    """Poles of 1 + C G = 0 for one DoF: G = 1 / ((I s^2 + b s)(1 + s T_a)), C = K_P + K_I/s + K_D s,
-    gains per degree as in Simulation.run."""
-    den = np.polymul(np.polymul([1, 0], [I, b, 0]), [T_a, 1])
-    return np.roots(np.polyadd(den, np.rad2deg([K_D, K_P, K_I])))
