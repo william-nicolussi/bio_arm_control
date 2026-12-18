@@ -1,13 +1,15 @@
 """Closed loop of the arm in MuJoCo, one step every millisecond:
 
-    trajectory theta_d -> feedforward (inverse dynamics) + PID -> tau_req -> allocator -> u -> MuJoCo
+    trajectory theta_d -> feedforward (inverse dynamics) + PID -> tau_req -> allocator -> act_target
+    -> activation compensator -> u -> MuJoCo
 
 1. Feedforward: the torque that follows theta_d (inverse dynamics).
 2. Simulation: the run, its log and its analysis (metrics, replay, titles, video).
 3. PID tuning: grid search of the gains (the PID itself and the poles of its loop: pid.py).
 
 The allocator (OnlineSolver, NeuralNetwork, ...) is the only link with the muscles: a callable
-get_activations(W, theta, theta_dot, tau_req) -> u, with u the activations of the controlled muscles.
+get_activations(W, theta, theta_dot, tau_req) -> act_target, the activations of the controlled muscles.
+The excitations u sent to MuJoCo come from ActivationCompensator (t_c_ms; None: u = act_target).
 """
 import itertools
 import time
@@ -16,6 +18,7 @@ import mujoco
 import numpy as np
 import pandas as pd
 
+from src.model.activation_compensator import ActivationCompensator
 from src.model.arm import HAND_BODY
 from src.sim.pid import PID
 from src.utils.html_generator import save_player_html
@@ -69,18 +72,19 @@ class Simulation:
         self.arm = arm
         self.traj = traj
         self.data = data
-        self.params = params        # W, p, K_P, K_I, K_D, delay_ms, feedforward, settled_start
+        self.params = params        # W, p, K_P, K_I, K_D, delay_ms, feedforward, settled_start, t_c_ms
         self.label = label
 
     # ----- run -----
     @classmethod
     def run(cls, model: mujoco.MjModel, arm, allocator, W: float, traj, K_P, K_I, K_D, delay_ms: float = 0.0,
-            feedforward: bool = True, settled_start: bool = True, label: str = "solver",
-            verbose: bool = True) -> "Simulation":
+            feedforward: bool = True, settled_start: bool = True, t_c_ms: float | None = None,
+            label: str = "solver", verbose: bool = True) -> "Simulation":
         """K_P [Nm/deg], K_I [Nm/(deg s)], K_D [Nm s/deg]: a number (same for every DoF) or one per DoF.
         feedforward: not for a step (infinite acceleration). settled_start: the activation states start at the
         solution of the first step (the arm already holds the start posture); otherwise at 0, and the arm moves
-        until they rise. Controlled muscles: ctrl = u, the other muscles of the model: 0."""
+        until they rise. t_c_ms: time constant [ms] of the activations (ActivationCompensator; None: u = act_target).
+        Controlled muscles: ctrl = u, the other muscles of the model: 0."""
         _check_run(model, arm, traj, feedforward)
         get_activations = _activation_function(allocator)
         n, idx, n_steps = arm.n_dofs, arm.muscle_indices, len(traj.t)
@@ -94,6 +98,7 @@ class Simulation:
         if settled_start:
             data.act[idx] = get_activations(W, traj.theta_d[0], np.zeros(n), tau_ff[0])
         mujoco.mj_forward(model, data)
+        compensator = ActivationCompensator(model, idx, data.act[idx], t_c_ms)
 
         has_hand = traj.hand_d is not None
         hand_id = model.body(HAND_BODY).id if has_hand else None
@@ -101,28 +106,29 @@ class Simulation:
         log = np.full((n_steps, len(columns)), np.nan)
 
         for k in range(n_steps):
-            # 1. measure  2. torque: feedforward + PID  3. allocation: activations
+            # 1. measure  2. torque: feedforward + PID  3. allocation: activations  4. excitations
             theta, theta_dot = arm.controlled_state(data.qpos, data.qvel)
             tau_fb = pid.step(theta, traj.theta_d[k])
             tau_req = tau_ff[k] + tau_fb
-            u = np.asarray(get_activations(W, theta, theta_dot, tau_req), dtype=float).reshape(-1)
-            if not np.all(np.isfinite(u)):
+            act_target = np.asarray(get_activations(W, theta, theta_dot, tau_req), dtype=float).reshape(-1)
+            if not np.all(np.isfinite(act_target)):
                 if verbose:
                     print(f"[warning] NaN activations at t = {traj.t[k]:g} ms: simulation stopped")
                 break
+            u = compensator.get_u(act_target)
             data.ctrl[:] = 0.0
             data.ctrl[idx] = u
 
-            # 4. log (torques of the muscles and passive torques projected on the DoFs)
+            # 5. log (torques of the muscles and passive torques projected on the DoFs)
             _, B = arm.full_qpos(theta)
             info = getattr(allocator, "last", None) or {}
             hand = [*data.xpos[hand_id], *traj.hand_d[k]] if has_hand else []
             log[k] = [*theta, *pid.theta_meas, *theta_dot, *traj.theta_d[k], *tau_req, *tau_ff[k], *tau_fb,
                       *pid.tau_I, *(B.T @ data.qfrc_actuator), *(B.T @ data.qfrc_passive),
                       info.get("rho", np.nan), info.get("saturated", np.nan), info.get("iterations", np.nan),
-                      *hand, *u, *data.act[idx]]
+                      *hand, *act_target, *u, *data.act[idx]]
 
-            # 5. MuJoCo: one step with these activations
+            # 6. MuJoCo: one step with these excitations
             mujoco.mj_step(model, data)
 
         df = pd.DataFrame(log, columns=columns)
@@ -130,7 +136,7 @@ class Simulation:
         df.insert(1, "phase", traj.phase)
         params = dict(W=float(W), p=getattr(allocator, "p_value", None), K_P=pid.K_P.tolist(),
                       K_I=pid.K_I.tolist(), K_D=pid.K_D.tolist(), delay_ms=float(delay_ms),
-                      feedforward=bool(feedforward), settled_start=bool(settled_start))
+                      feedforward=bool(feedforward), settled_start=bool(settled_start), t_c_ms=t_c_ms)
         return cls(arm, traj, df, params, label)
 
     # ----- data -----
@@ -147,7 +153,8 @@ class Simulation:
         return self.data[[f"{name}_{d}" for d in self.arm.dof_names]].to_numpy()
 
     def muscles(self, prefix: str = "u") -> np.ndarray:
-        """(N, M): u (allocator) or act (activation state) of every controlled muscle."""
+        """(N, M) of every controlled muscle: act_target (allocator), u (excitation sent) or act (activation
+        state). Runs saved before the compensator have no act_target: there u is the allocator."""
         return self.data[[f"{prefix}_{m}" for m in self.arm.muscle_names]].to_numpy()
 
     @property
@@ -250,6 +257,8 @@ class Simulation:
             title += f", delay={p['delay_ms']:g} ms"
         if p["feedforward"]:
             title += ", ff"
+        if p.get("t_c_ms") is not None:
+            title += f", $T_c$={p['t_c_ms']:g} ms"
         return title
 
     @property
@@ -368,7 +377,7 @@ def _log_columns(arm, has_hand: bool) -> list:
     dofs, muscles = arm.dof_names, arm.muscle_names
     return ([f"{name}_{d}" for name in PER_DOF_COLUMNS for d in dofs] + ["rho", "saturated", "iterations"]
             + (["hand_x", "hand_y", "hand_z", "hand_d_x", "hand_d_y", "hand_d_z"] if has_hand else [])
-            + [f"u_{m}" for m in muscles] + [f"act_{m}" for m in muscles])
+            + [f"act_target_{m}" for m in muscles] + [f"u_{m}" for m in muscles] + [f"act_{m}" for m in muscles])
 
 
 # ======================================================================================================
@@ -376,7 +385,7 @@ def _log_columns(arm, has_hand: bool) -> list:
 # ======================================================================================================
 def pid_grid_search(model: mujoco.MjModel, arm, allocator, W: float, traj, K_P_values, K_I_values, K_D_values,
                     delay_ms: float = 0.0, feedforward: bool = True, settled_start: bool = True,
-                    last_ms: float = 200.0) -> pd.DataFrame:
+                    t_c_ms: float | None = None, last_ms: float = 200.0) -> pd.DataFrame:
     """Every combination of the gains (each value: a number for every DoF, or one per DoF). Errors on all the
     DoFs together: rms, overshoot (largest of the DoFs), final_err (mean |e| in the last last_ms).
     Sorted by rms; NaN if the run stopped."""
@@ -385,7 +394,7 @@ def pid_grid_search(model: mujoco.MjModel, arm, allocator, W: float, traj, K_P_v
     combos = list(itertools.product(K_P_values, K_I_values, K_D_values))
     for i, (kp, ki, kd) in enumerate(combos, 1):
         sim = Simulation.run(model, arm, allocator, W, traj, kp, ki, kd, delay_ms=delay_ms,
-                             feedforward=feedforward, settled_start=settled_start, verbose=False)
+                             feedforward=feedforward, settled_start=settled_start, t_c_ms=t_c_ms, verbose=False)
         e = sim.dofs("theta_d") - sim.dofs("theta")
         if np.isnan(e).any():
             rms = overshoot = final_err = np.nan

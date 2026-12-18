@@ -84,6 +84,7 @@ def load_simulations(save_path: str, arm, labels: list = None) -> dict:
         files = {label: files[label] for label in labels if label in files}
     traj = Trajectory.from_dict(parameters["trajectory"], arm)
     params = {k: parameters[k] for k in ("W", "p", "K_P", "K_I", "K_D", "delay_ms", "feedforward", "settled_start")}
+    params["t_c_ms"] = parameters.get("t_c_ms")         # absent in runs saved before the compensator
     return {label: Simulation(arm, traj, pd.read_csv(os.path.join(save_path, name)), dict(params), label)
             for label, name in files.items()}
 
@@ -166,11 +167,11 @@ def plot_torques(sims, title: str = None, joint_passive: bool = False, show_phas
 def plot_activations(sims, title: str = None, state: bool = False, show_phases: bool = True,
                      t_min: float = None, t_max: float = None, ncols: int = None,
                      save_dir: str = None, show: bool = True) -> None:
-    """One panel per muscle: u of every allocator, or (state=True) the activation state of MuJoCo."""
+    """One panel per muscle: the activations of every allocator, or (state=True) the activation state of MuJoCo."""
     sims = _as_dict(sims)
     first = _first(sims)
     rows = _window(first, t_min, t_max)
-    prefix = "act" if state else "u"
+    prefix = "act" if state else ("act_target" if f"act_target_{first.arm.muscle_names[0]}" in first.data else "u")
     muscles = first.arm.muscles
     name = "Activation states" if state else "Muscle activations"
     plot_panels(title=title or f"{name} ({_title(sims)})", x=first.t[rows],
